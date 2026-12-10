@@ -1,0 +1,12 @@
+name: Release Auto-Builder
+on:
+  push:
+    tags:
+      - 'v*'
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Pack Pure Extension ZIP
+        run: cd extension && zip -r ../Semantic_Context_Harvester_Release.zip manifest.json popup.html popup.js icon.png

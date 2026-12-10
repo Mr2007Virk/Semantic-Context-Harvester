@@ -1,0 +1,11 @@
+node_modules/
+.next/
+.vercel/
+*.sqlite
+*.db
+.DS_Store
+__pycache__/
+*.pyc
+/tmp/
+*.zip
+!toolkit/assets/*.png

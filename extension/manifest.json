@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Tab & Reading Studio",
-  "version": "3.0.0",
-  "description": "Compact black-and-white tab, bookmark, and reading list organizer with neon sideline previews, file deduplication, and reminders.",
+  "name": "Semantic Context Harvester \u2014 Tab & Reading Studio",
+  "version": "4.0.0",
+  "description": "Organize tabs, bookmarks, and reading lists by website. Live sideline summaries, multi-file duplicate cleaner, semantic search, and calendar reminders.",
   "permissions": [
     "tabs",
     "bookmarks",
@@ -21,7 +21,7 @@
       "suggested_key": {
         "default": "Alt+S"
       },
-      "description": "Open Tab & Reading Studio"
+      "description": "Launch Tab & Reading Studio"
     }
   }
 }

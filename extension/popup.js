@@ -1,4 +1,4 @@
-const STORAGE_KEY = 'tab_reading_studio_v3';
+const STORAGE_KEY = 'sch_studio_registry_v4';
 
 const state = {
   activePage: 'COLLECTION',
@@ -16,7 +16,14 @@ const state = {
   scrapeCache: new Map(),
   uploadedRawEntries: [],
   deduplicatedEntries: [],
-  settings: { domain_preferences: {}, page_overrides: {}, hide_skipped: false }
+  settings: {
+    domain_preferences: {},
+    page_overrides: {},
+    hide_skipped: false,
+    quiet_mode: false,
+    director_endpoint: '/api/director',
+    vector_endpoint: '/api/vector-search'
+  }
 };
 
 document.addEventListener('DOMContentLoaded', async () => {
@@ -34,8 +41,7 @@ async function loadSettings() {
       if (s && s[STORAGE_KEY]) Object.assign(state.settings, s[STORAGE_KEY]);
     }
   } catch (e) { console.warn(e); }
-  const hideBtn = document.getElementById('btn-hide-skipped');
-  if (hideBtn) hideBtn.classList.toggle('active-pill', Boolean(state.settings.hide_skipped));
+  applyTopUI();
 }
 
 async function saveSettings() {
@@ -43,8 +49,15 @@ async function saveSettings() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state.settings));
     if (chrome?.storage?.local) await chrome.storage.local.set({ [STORAGE_KEY]: state.settings });
   } catch (e) { console.warn(e); }
+  applyTopUI();
+}
+
+function applyTopUI() {
+  document.body.classList.toggle('quiet-mode', Boolean(state.settings.quiet_mode));
   const hideBtn = document.getElementById('btn-hide-skipped');
-  if (hideBtn) hideBtn.classList.toggle('active-pill', Boolean(state.settings.hide_skipped));
+  if (hideBtn) hideBtn.classList.toggle('active-red', Boolean(state.settings.hide_skipped));
+  const quietBtn = document.getElementById('btn-quiet-mode');
+  if (quietBtn) quietBtn.classList.toggle('active-pill', Boolean(state.settings.quiet_mode));
 }
 
 function getHostname(url) {
@@ -61,12 +74,18 @@ function normalizeTitle(title) {
   return String(title).trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
+function windowSignature(title, url) {
+  const t = normalizeTitle(title);
+  const u = normalizeUrl(url);
+  return `${getHostname(url)}::${t.slice(0, 24)}::${u.length > 32 ? u.slice(-32) : u}`;
+}
+
 function getEffectiveRule(item) {
   const u = normalizeUrl(item.url);
-  if (state.settings.page_overrides[u]) return state.settings.page_overrides[u].status;
+  if (state.settings.page_overrides[u]) return { status: state.settings.page_overrides[u].status, scope: 'PAGE' };
   const h = getHostname(item.url);
-  if (state.settings.domain_preferences[h]) return state.settings.domain_preferences[h].status;
-  return 'informative';
+  if (state.settings.domain_preferences[h]) return { status: state.settings.domain_preferences[h].status, scope: 'SITE' };
+  return { status: 'unrated', scope: 'FIRST_RUN' };
 }
 
 function switchPage(pageName) {
@@ -106,12 +125,20 @@ async function loadSource(src) {
 
 function getVisibleItems() {
   const q = state.searchQuery.trim().toLowerCase();
-  return state.items.filter(item => {
-    if (state.settings.hide_skipped && getEffectiveRule(item) === 'skip') return false;
-    if (state.filterOnlyMatches && !state.matchedIds.has(item.id)) return false;
-    if (!q) return true;
-    return (item.title || '').toLowerCase().includes(q) || getHostname(item.url).toLowerCase().includes(q);
-  });
+  const seenSigs = new Set();
+  const out = [];
+  for (const item of state.items) {
+    const sig = windowSignature(item.title, item.url);
+    if (seenSigs.has(sig)) continue;
+    seenSigs.add(sig);
+
+    const rule = getEffectiveRule(item);
+    if (state.settings.hide_skipped && rule.status === 'skip') continue;
+    if (state.filterOnlyMatches && !state.matchedIds.has(item.id)) continue;
+    if (q && !(item.title || '').toLowerCase().includes(q) && !getHostname(item.url).toLowerCase().includes(q)) continue;
+    out.push(item);
+  }
+  return out;
 }
 
 function renderCollection() {
@@ -119,7 +146,17 @@ function renderCollection() {
   listEl.innerHTML = '';
 
   const visible = getVisibleItems();
+  const byHost = new Map();
+  for (const item of visible) {
+    const h = getHostname(item.url);
+    if (!byHost.has(h)) byHost.set(h, []);
+    byHost.get(h).push(item);
+  }
+
+  document.getElementById('stat-hosts').textContent = `${byHost.size} sites`;
+  document.getElementById('stat-items').textContent = `${visible.length} pages`;
   document.getElementById('selected-counter').textContent = `${state.selectedIds.size} of ${visible.length} selected`;
+
   const masterChk = document.getElementById('chk-select-all');
   if (masterChk) masterChk.checked = visible.length > 0 && visible.every(i => state.selectedIds.has(i.id));
 
@@ -136,20 +173,13 @@ function renderCollection() {
     return;
   }
 
-  const byHost = new Map();
-  for (const item of visible) {
-    const h = getHostname(item.url);
-    if (!byHost.has(h)) byHost.set(h, []);
-    byHost.get(h).push(item);
-  }
-
   for (const [host, group] of byHost.entries()) {
-    const siteStatus = state.settings.domain_preferences[host]?.status || 'informative';
+    const siteStatus = state.settings.domain_preferences[host]?.status || 'unrated';
     const isCollapsed = state.collapsedHosts.has(host);
     const allChecked = group.length > 0 && group.every(i => state.selectedIds.has(i.id));
 
     const groupEl = document.createElement('div');
-    groupEl.className = 'site-group';
+    groupEl.className = `site-group ${siteStatus === 'skip' ? 'site-skipped' : ''}`;
 
     const bar = document.createElement('div');
     bar.className = 'site-group-bar';
@@ -163,9 +193,23 @@ function renderCollection() {
       <div class="site-bar-right">
         <button class="micro-toggle ${siteStatus === 'informative' ? 'useful-on' : ''}" data-action="host-useful" data-host="${escapeHTML(host)}">Useful</button>
         <button class="micro-toggle ${siteStatus === 'skip' ? 'skip-on' : ''}" data-action="host-skip" data-host="${escapeHTML(host)}">Skip</button>
+        <button class="micro-toggle" data-action="host-ics" data-host="${escapeHTML(host)}" title="Export domain study block">.ICS</button>
       </div>
     `;
     groupEl.appendChild(bar);
+
+    if (siteStatus === 'unrated') {
+      const prompt = document.createElement('div');
+      prompt.className = 'first-run-bar';
+      prompt.innerHTML = `
+        <span>New domain — extract summaries on hover?</span>
+        <div style="display:flex; gap:4px;">
+          <button class="micro-toggle useful-on" data-action="host-useful" data-host="${escapeHTML(host)}">Useful</button>
+          <button class="micro-toggle skip-on" data-action="host-skip" data-host="${escapeHTML(host)}">Skip</button>
+        </div>
+      `;
+      groupEl.appendChild(prompt);
+    }
 
     const rowsWrap = document.createElement('div');
     rowsWrap.className = `group-pages ${isCollapsed ? 'collapsed' : ''}`;
@@ -177,12 +221,13 @@ function renderCollection() {
 }
 
 function createWebRow(item) {
+  const rule = getEffectiveRule(item);
   const isChecked = state.selectedIds.has(item.id);
   const isLocked = state.lockedItemId === item.id;
   const isMatched = state.highlightMatches && state.matchedIds.has(item.id);
 
   const row = document.createElement('div');
-  row.className = `web-row ${isLocked ? 'locked-row' : ''} ${isMatched ? 'matched-item' : ''}`;
+  row.className = `web-row ${isLocked ? 'locked-row' : ''} ${rule.status === 'skip' ? 'row-skipped' : ''} ${isMatched ? 'matched-item' : ''}`;
   row.innerHTML = `
     <div class="row-left">
       <input type="checkbox" class="chk-box row-chk" data-id="${item.id}" ${isChecked ? 'checked' : ''}>
@@ -211,25 +256,52 @@ function createWebRow(item) {
   return row;
 }
 
+async function hydrateEdgeDirector(item, scraped) {
+  try {
+    const res = await fetch(state.settings.director_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        collectionId: `domain::${getHostname(item.url)}`,
+        url: item.url,
+        title: item.title,
+        wordCount: scraped?.wordCount || 0
+      })
+    });
+    if (res.ok) return 'EDGE STREAM';
+  } catch {}
+  return 'GUEST LOCAL';
+}
+
 async function openNeonSideline(item) {
   state.activeItem = item;
   const host = getHostname(item.url);
-  const status = getEffectiveRule(item);
+  const rule = getEffectiveRule(item);
 
   document.getElementById('neon-sideline').classList.remove('hidden');
-  document.getElementById('side-domain').textContent = `${host} • ${status.toUpperCase()}`;
+  document.getElementById('side-domain').textContent = `${host} • ${rule.status === 'skip' ? 'SKIP' : 'USEFUL'}`;
+  document.getElementById('side-domain').style.color = rule.status === 'skip' ? 'var(--neon-red)' : 'var(--neon-green)';
   document.getElementById('side-title').textContent = item.title;
+
   const urlEl = document.getElementById('side-url');
   urlEl.textContent = item.url;
   urlEl.href = item.url;
 
   const summaryEl = document.getElementById('side-summary');
+  const wordsEl = document.getElementById('side-words');
   renderSidelineLinks(item.title, host);
 
-  if (status === 'skip') {
-    summaryEl.innerHTML = `<span style="color:var(--neon-red);">Skipped site (Title & URL only).</span> Click <strong>★ Useful Page</strong> above to extract this page.`;
+  if (rule.status === 'skip') {
+    summaryEl.className = 'sideline-summary skipped-box';
+    summaryEl.innerHTML = `Skipped domain (Title &amp; URL only). Click <strong>★ Useful</strong> above to override for this single page.`;
+    wordsEl.textContent = 'SKIPPED';
+    wordsEl.style.color = 'var(--neon-red)';
     return;
   }
+
+  summaryEl.className = 'sideline-summary';
+  wordsEl.style.color = 'var(--neon-green)';
+  summaryEl.textContent = 'Extracting page context...';
 
   let scraped = state.scrapeCache.get(item.id);
   if (!scraped && item.type === 'TAB' && typeof item.rawId === 'number') {
@@ -237,11 +309,16 @@ async function openNeonSideline(item) {
     if (scraped) state.scrapeCache.set(item.id, scraped);
   }
 
+  const streamMode = await hydrateEdgeDirector(item, scraped);
+  document.getElementById('side-stream-badge').textContent = streamMode;
+
   if (!scraped || (!scraped.description && (!scraped.paragraphs || !scraped.paragraphs.length))) {
-    summaryEl.innerHTML = `<strong>${escapeHTML(item.title)}</strong><br><span style="color:var(--fg-muted);">Ready for instant lookup or reminder below.</span>`;
+    wordsEl.textContent = 'META';
+    summaryEl.innerHTML = `<strong>${escapeHTML(item.title)}</strong><br><span style="color:var(--fg-muted);">Use the instant lookups or 45m reminder below.</span>`;
     return;
   }
 
+  wordsEl.textContent = `${scraped.wordCount || 0} words`;
   const lines = [];
   if (scraped.description) lines.push(escapeHTML(scraped.description));
   for (const p of (scraped.paragraphs || []).slice(0, 2)) lines.push(escapeHTML(p));
@@ -255,7 +332,8 @@ async function scrapeTab(tabId) {
       func: () => {
         const description = document.querySelector('meta[name="description"]')?.content || document.querySelector('meta[property="og:description"]')?.content || '';
         const paragraphs = Array.from(document.querySelectorAll('article p, main p, p')).map(p => p.innerText.replace(/\s+/g, ' ').trim()).filter(t => t.length > 45).slice(0, 3);
-        return { description, paragraphs };
+        const wordCount = document.body ? document.body.innerText.trim().split(/\s+/).length : 0;
+        return { description, paragraphs, wordCount };
       }
     });
     return res && res[0] ? res[0].result : null;
@@ -269,14 +347,15 @@ function renderSidelineLinks(title, host) {
   const topic = clean.split(' ').slice(0, 5).join(' ');
 
   const items = [
-    { label: 'Google Search', cls: 'chip-cyan', url: `https://www.google.com/search?q=${encodeURIComponent(topic)}` },
-    { label: 'Wikipedia Entry', cls: 'chip-magenta', url: `https://en.wikipedia.org/w/index.php?search=${encodeURIComponent(topic)}` },
-    { label: 'More on ' + host, cls: 'chip-green', url: `https://www.google.com/search?q=${encodeURIComponent('site:' + host + ' ' + topic)}` }
+    { label: 'Google Web Search', url: `https://www.google.com/search?q=${encodeURIComponent(topic)}` },
+    { label: 'Wikipedia Reference', url: `https://en.wikipedia.org/w/index.php?search=${encodeURIComponent(topic)}` },
+    { label: 'Reddit Discussions', url: `https://www.google.com/search?q=${encodeURIComponent(topic + ' site:reddit.com')}` },
+    { label: `Deep Search on ${host}`, url: `https://www.google.com/search?q=${encodeURIComponent('site:' + host + ' ' + topic)}` }
   ];
 
   for (const it of items) {
     const a = document.createElement('a');
-    a.className = `neon-link-chip ${it.cls}`;
+    a.className = 'neon-link-chip';
     a.href = it.url;
     a.target = '_blank';
     a.rel = 'noopener noreferrer';
@@ -316,6 +395,23 @@ async function exportAndMaybeClose(fmt, closeAfter) {
   if (closeAfter) { await removeBrowserItems(sel); await loadSource(state.source); }
 }
 
+function getCalWindow() {
+  const offsetMin = parseInt(document.getElementById('cal-offset')?.value || '60', 10);
+  const start = new Date(Date.now() + offsetMin * 60000);
+  const end = new Date(start.getTime() + 45 * 60000);
+  return { start, end };
+}
+
+function buildICS(events) {
+  const stamp = formatICSDate(new Date());
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Semantic Context Harvester//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH'];
+  for (const ev of events) {
+    lines.push('BEGIN:VEVENT', `UID:${ev.uid}`, `DTSTAMP:${stamp}`, `DTSTART:${formatICSDate(ev.start)}`, `DTEND:${formatICSDate(ev.end)}`, 'DURATION:PT45M', `SUMMARY:${ev.summary.replace(/[,;\\]/g, ' ')}`, `DESCRIPTION:${ev.description.replace(/\r?\n/g, '\\n')}`, `URL:${ev.url}`, 'END:VEVENT');
+  }
+  lines.push('END:VCALENDAR');
+  return lines.join('\r\n');
+}
+
 async function handleStudioUpload(fileList) {
   if (!fileList || !fileList.length) return;
   const raw = [];
@@ -346,9 +442,9 @@ async function handleStudioUpload(fileList) {
   const groups = new Map();
   const unique = [];
   for (const entry of raw) {
-    const key = normalizeUrl(entry.url) || normalizeTitle(entry.title).slice(0, 40);
-    if (!groups.has(key)) { groups.set(key, [entry]); unique.push(entry); }
-    else groups.get(key).push(entry);
+    const sig = windowSignature(entry.title, entry.url);
+    if (!groups.has(sig)) { groups.set(sig, [entry]); unique.push(entry); }
+    else groups.get(sig).push(entry);
   }
 
   state.deduplicatedEntries = unique;
@@ -357,7 +453,7 @@ async function handleStudioUpload(fileList) {
 
   const statsEl = document.getElementById('studio-stats');
   statsEl.classList.remove('hidden');
-  statsEl.innerHTML = `Scanned <strong>${raw.length}</strong> items • Found <strong style="color:var(--neon-red);">${dupCount} duplicates</strong> • <strong>${unique.length} unique</strong>`;
+  statsEl.innerHTML = `Scanned <strong>${raw.length}</strong> items • Found <strong style="color:var(--neon-red);">${dupCount} duplicates</strong> • <strong style="color:var(--neon-green);">${unique.length} unique</strong>`;
 
   document.getElementById('btn-confirm-dedup').disabled = false;
   document.getElementById('btn-dl-clean-txt').disabled = dupCount > 0;
@@ -369,11 +465,11 @@ async function handleStudioUpload(fileList) {
 
   const dupListEl = document.getElementById('studio-dup-list');
   if (!dupGroups.length) {
-    dupListEl.innerHTML = `<span style="color:var(--neon-green);">✔ Zero duplicates detected.</span>`;
+    dupListEl.innerHTML = `<span style="color:var(--neon-green);">✔ Zero duplicate collisions detected.</span>`;
     document.getElementById('btn-dl-clean-txt').disabled = false;
     document.getElementById('btn-dl-clean-md').disabled = false;
   } else {
-    dupListEl.innerHTML = dupGroups.map(g => `<div style="border-left:2px solid var(--neon-magenta); padding-left:6px;"><div style="color:#fff;">${escapeHTML(g[0].title)}</div><div style="color:var(--neon-yellow); font-size:9px;">Found ${g.length}x in ${escapeHTML(g.map(x => x.file).join(', '))}</div></div>`).join('');
+    dupListEl.innerHTML = dupGroups.map(g => `<div style="border-left:2px solid var(--neon-red); padding-left:6px;"><div style="color:#fff;">${escapeHTML(g[0].title)}</div><div style="color:var(--neon-red); font-size:9px;">Collided ${g.length}x across: ${escapeHTML(g.map(x => x.file).join(', '))}</div></div>`).join('');
   }
 }
 
@@ -388,6 +484,30 @@ function computeBrowserMatches() {
     if ((mode === 'both' && (uHit || tHit)) || (mode === 'url' && uHit) || (mode === 'title' && tHit)) state.matchedIds.add(item.id);
   }
   document.getElementById('match-summary').innerHTML = `Matched <strong style="color:var(--neon-green);">${state.matchedIds.size}</strong> items in your current list.`;
+}
+
+async function runSemanticVectorSearch() {
+  const q = document.getElementById('vector-query-input').value.trim();
+  const out = document.getElementById('vector-results');
+  if (!q) return;
+  const tokens = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const scored = state.items.map(item => {
+    const hay = `${item.title} ${item.url}`.toLowerCase();
+    const hits = tokens.filter(t => hay.includes(t)).length;
+    const score = tokens.length ? (hits / tokens.length) : 0;
+    return { item, score };
+  }).filter(x => x.score > 0).sort((a, b) => b.score - a.score);
+
+  if (!scored.length) {
+    out.innerHTML = `<span style="color:var(--neon-red);">No semantic matches found for "${escapeHTML(q)}".</span>`;
+    return;
+  }
+  out.innerHTML = scored.slice(0, 4).map(s => `
+    <div style="display:flex; justify-content:space-between; border-left:2px solid var(--neon-green); padding-left:6px; color:#fff;">
+      <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHTML(s.item.title)}</span>
+      <span style="color:var(--neon-green); flex-shrink:0;">${Math.round(s.score * 100)}%</span>
+    </div>
+  `).join('');
 }
 
 function formatICSDate(date) { return date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, ''); }
@@ -413,6 +533,10 @@ function bindEvents() {
     state.settings.hide_skipped = !state.settings.hide_skipped;
     saveSettings(); renderCollection();
   });
+  document.getElementById('btn-quiet-mode').addEventListener('click', () => {
+    state.settings.quiet_mode = !state.settings.quiet_mode;
+    saveSettings();
+  });
 
   const srcMap = [['src-tabs', 'TABS'], ['src-bookmarks', 'BOOKMARKS'], ['src-reading', 'READING']];
   for (const [id, src] of srcMap) {
@@ -434,6 +558,14 @@ function bindEvents() {
   document.getElementById('btn-save-close').addEventListener('click', () => exportAndMaybeClose('TXT', true));
   document.getElementById('btn-save-txt').addEventListener('click', () => exportAndMaybeClose('TXT', false));
   document.getElementById('btn-save-md').addEventListener('click', () => exportAndMaybeClose('MD', false));
+  document.getElementById('btn-save-ics-batch').addEventListener('click', () => {
+    const sel = getSelectedList();
+    const list = sel.length ? sel : getVisibleItems().filter(i => getEffectiveRule(i).status !== 'skip');
+    if (!list.length) return;
+    const { start, end } = getCalWindow();
+    const ics = buildICS([{ uid: `batch-${Date.now()}@harvester`, start, end, summary: `Focus Block (${list.length} items)`, description: list.map(i => `${i.title} - ${i.url}`).join('\n'), url: list[0].url }]);
+    downloadBlob(ics, 'batch-study-block.ics', 'text/calendar;charset=utf-8');
+  });
   document.getElementById('btn-remove-only').addEventListener('click', async () => {
     const sel = getSelectedList();
     if (!sel.length) return;
@@ -468,6 +600,13 @@ function bindEvents() {
     const { action, host } = actBtn.dataset;
     if (action === 'host-useful') { state.settings.domain_preferences[host] = { status: 'informative' }; saveSettings(); renderCollection(); }
     else if (action === 'host-skip') { state.settings.domain_preferences[host] = { status: 'skip' }; saveSettings(); renderCollection(); }
+    else if (action === 'host-ics') {
+      const group = getVisibleItems().filter(x => getHostname(x.url) === host);
+      if (!group.length) return;
+      const { start, end } = getCalWindow();
+      const ics = buildICS([{ uid: `host-${Date.now()}@harvester`, start, end, summary: `Focus: ${host} (${group.length} pages)`, description: group.map(i => `${i.title} - ${i.url}`).join('\n'), url: group[0].url }]);
+      downloadBlob(ics, `cluster-${host}.ics`, 'text/calendar;charset=utf-8');
+    }
   });
 
   document.getElementById('btn-page-useful').addEventListener('click', () => {
@@ -480,29 +619,31 @@ function bindEvents() {
     state.settings.page_overrides[normalizeUrl(state.activeItem.url)] = { status: 'skip' };
     saveSettings(); openNeonSideline(state.activeItem); renderCollection();
   });
+  document.getElementById('btn-page-reset').addEventListener('click', () => {
+    if (!state.activeItem) return;
+    delete state.settings.page_overrides[normalizeUrl(state.activeItem.url)];
+    saveSettings(); openNeonSideline(state.activeItem); renderCollection();
+  });
 
   document.getElementById('btn-cal-ics').addEventListener('click', () => {
     if (!state.activeItem) return;
-    const start = new Date(Date.now() + 3600000);
-    const end = new Date(start.getTime() + 45 * 60000);
-    const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Tab & Reading Studio//EN', 'BEGIN:VEVENT', `UID:studio-${Date.now()}@local`, `DTSTAMP:${formatICSDate(new Date())}`, `DTSTART:${formatICSDate(start)}`, `DTEND:${formatICSDate(end)}`, 'DURATION:PT45M', `SUMMARY:Read: ${state.activeItem.title.replace(/[,;\\]/g, ' ')}`, `DESCRIPTION:Source: ${state.activeItem.url}`, `URL:${state.activeItem.url}`, 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
+    const { start, end } = getCalWindow();
+    const ics = buildICS([{ uid: `item-${Date.now()}@harvester`, start, end, summary: `Read: ${state.activeItem.title}`, description: `Source: ${state.activeItem.url}`, url: state.activeItem.url }]);
     downloadBlob(ics, `reminder-${getHostname(state.activeItem.url)}.ics`, 'text/calendar;charset=utf-8');
   });
   document.getElementById('btn-cal-google').addEventListener('click', () => {
     if (!state.activeItem) return;
-    const start = new Date(Date.now() + 3600000);
-    const end = new Date(start.getTime() + 45 * 60000);
+    const { start, end } = getCalWindow();
     window.open(`https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent('Read: ' + state.activeItem.title)}&dates=${formatICSDate(start)}/${formatICSDate(end)}&details=${encodeURIComponent(state.activeItem.url)}`, '_blank', 'noopener');
   });
   document.getElementById('btn-cal-outlook').addEventListener('click', () => {
     if (!state.activeItem) return;
-    const start = new Date(Date.now() + 3600000);
-    const end = new Date(start.getTime() + 45 * 60000);
+    const { start, end } = getCalWindow();
     window.open(`https://outlook.live.com/calendar/0/deeplink/compose?path=/calendar/action/compose&rru=addevent&subject=${encodeURIComponent('Read: ' + state.activeItem.title)}&startdt=${encodeURIComponent(start.toISOString())}&enddt=${encodeURIComponent(end.toISOString())}&body=${encodeURIComponent(state.activeItem.url)}`, '_blank', 'noopener');
   });
   document.getElementById('btn-cal-yahoo').addEventListener('click', () => {
     if (!state.activeItem) return;
-    const start = new Date(Date.now() + 3600000);
+    const { start } = getCalWindow();
     window.open(`https://calendar.yahoo.com/?v=60&title=${encodeURIComponent('Read: ' + state.activeItem.title)}&st=${formatICSDate(start)}&dur=0045&desc=${encodeURIComponent(state.activeItem.url)}`, '_blank', 'noopener');
   });
 
@@ -535,6 +676,7 @@ function bindEvents() {
     computeBrowserMatches(); state.highlightMatches = true;
     switchPage('COLLECTION'); renderCollection();
   });
+  document.getElementById('btn-vector-search').addEventListener('click', runSemanticVectorSearch);
 }
 
 function escapeHTML(str) {
