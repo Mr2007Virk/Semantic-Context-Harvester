@@ -13,7 +13,6 @@
       --fg-dim: rgba(255, 255, 255, 0.38);
       --border-white: rgba(255, 255, 255, 0.85);
       --border-subtle: rgba(255, 255, 255, 0.18);
-      /* STRICT 4-COLOR PALETTE: BLACK, WHITE, NEON GREEN, NEON RED */
       --neon-green: #00ff88;
       --neon-green-dim: rgba(0, 255, 136, 0.14);
       --neon-red: #ff2a54;
@@ -30,8 +29,8 @@
     * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
 
     body {
-      width: 460px;
-      height: 520px;
+      width: 470px;
+      height: 530px;
       background: var(--bg-black);
       color: var(--fg-white);
       font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
@@ -41,29 +40,22 @@
       letter-spacing: -0.01em;
     }
 
-    body.quiet-mode {
-      --neon-green: #00cc6a;
-      --neon-red: #d92347;
-      --border-white: rgba(255, 255, 255, 0.55);
-    }
-
-    /* TOP BAR: MINIMAL WHITE-BORDERED PAGE SWITCHERS ON PURE BLACK */
     .top-nav {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 10px 12px;
+      padding: 9px 12px;
       border-bottom: 1px solid var(--border-subtle);
       background: var(--bg-black);
     }
 
-    .page-switch-group { display: flex; gap: 6px; }
+    .page-switch-group { display: flex; gap: 5px; }
 
     .btn-white {
       background: var(--bg-black);
       color: var(--fg-white);
       border: 1px solid var(--border-white);
-      padding: 5px 10px;
+      padding: 5px 9px;
       font-size: 11px;
       font-weight: 500;
       border-radius: 6px;
@@ -89,7 +81,7 @@
       background: transparent;
       color: var(--fg-muted);
       border: 1px solid var(--border-subtle);
-      padding: 4px 8px;
+      padding: 4px 7px;
       font-size: 10px;
       border-radius: 5px;
       cursor: pointer;
@@ -103,6 +95,12 @@
       background: rgba(255, 255, 255, 0.08);
     }
 
+    .btn-ghost.active-green {
+      color: var(--neon-green);
+      border-color: var(--neon-green);
+      background: var(--neon-green-dim);
+    }
+
     .btn-ghost.active-red {
       color: var(--neon-red);
       border-color: var(--neon-red);
@@ -113,7 +111,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 7px 12px;
+      padding: 6px 12px;
       border-bottom: 1px solid var(--border-subtle);
       gap: 6px;
     }
@@ -121,10 +119,10 @@
     .source-tabs { display: flex; gap: 4px; align-items: center; }
 
     .telemetry-counters {
-      font-size: 9.5px;
+      font-size: 9px;
       color: var(--fg-muted);
       display: flex;
-      gap: 6px;
+      gap: 5px;
       align-items: center;
     }
 
@@ -135,7 +133,7 @@
       font-size: 11px;
       padding: 4px 8px;
       border-radius: 5px;
-      width: 125px;
+      width: 120px;
       outline: none;
     }
 
@@ -146,13 +144,12 @@
     .hidden { display: none !important; }
 
     .collection-stage { flex: 1; display: flex; overflow: hidden; position: relative; }
-    .collection-list { flex: 1; overflow-y: auto; padding: 8px 10px; }
+    .collection-list { flex: 1; overflow-y: auto; padding: 7px 10px; }
     .collection-list::-webkit-scrollbar { width: 4px; }
     .collection-list::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.3); border-radius: 2px; }
 
-    /* WEBSITE GROUP CARDS */
     .site-group {
-      margin-bottom: 8px;
+      margin-bottom: 7px;
       border: 1px solid var(--border-subtle);
       border-radius: 7px;
       background: var(--bg-panel);
@@ -168,7 +165,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 6px 8px;
+      padding: 5px 8px;
       background: #0a0a0a;
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     }
@@ -176,15 +173,15 @@
     .site-bar-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
     .chevron-btn { background: transparent; border: none; color: var(--fg-white); font-size: 10px; cursor: pointer; width: 14px; }
     .site-host-label { font-size: 11px; font-weight: 600; color: var(--fg-white); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .site-count-pill { font-size: 9px; color: var(--fg-muted); border: 1px solid var(--border-subtle); padding: 0 5px; border-radius: 10px; }
-    .site-bar-right { display: flex; gap: 4px; align-items: center; }
+    .site-count-pill { font-size: 8.5px; color: var(--fg-muted); border: 1px solid var(--border-subtle); padding: 0 4px; border-radius: 10px; }
+    .site-bar-right { display: flex; gap: 3px; align-items: center; }
 
     .micro-toggle {
       background: transparent;
       color: var(--fg-dim);
       border: 1px solid rgba(255, 255, 255, 0.16);
-      padding: 2px 6px;
-      font-size: 9px;
+      padding: 2px 5px;
+      font-size: 8.5px;
       border-radius: 4px;
       cursor: pointer;
     }
@@ -192,17 +189,7 @@
     .micro-toggle:hover { color: var(--fg-white); border-color: var(--fg-white); }
     .micro-toggle.useful-on { color: var(--neon-green); border-color: var(--neon-green); background: var(--neon-green-dim); }
     .micro-toggle.skip-on { color: var(--neon-red); border-color: var(--neon-red); background: var(--neon-red-dim); }
-
-    .first-run-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 4px 8px;
-      background: rgba(0, 255, 136, 0.07);
-      border-bottom: 1px solid rgba(0, 255, 136, 0.25);
-      font-size: 9.5px;
-      color: var(--neon-green);
-    }
+    .micro-toggle.active-saved { color: #000000; background: var(--neon-green); border-color: var(--neon-green); font-weight: 700; }
 
     .group-pages { display: flex; flex-direction: column; }
     .group-pages.collapsed { display: none; }
@@ -211,7 +198,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 6px 8px;
+      padding: 5px 8px;
       gap: 7px;
       border-bottom: 1px solid rgba(255, 255, 255, 0.05);
       cursor: pointer;
@@ -222,7 +209,6 @@
     .web-row:last-child { border-bottom: none; }
     .web-row:hover, .web-row.locked-row { background: var(--bg-hover); }
 
-    /* Neon Green / Red status indicator bar on hover */
     .web-row:hover::before, .web-row.locked-row::before {
       content: "";
       position: absolute;
@@ -236,12 +222,7 @@
       box-shadow: 0 0 8px var(--neon-red);
     }
 
-    .web-row.matched-item {
-      background: var(--neon-green-dim);
-      border-left: 3px solid var(--neon-green);
-    }
-
-    .row-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+    .row-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
 
     .chk-box {
       appearance: none; -webkit-appearance: none; width: 13px; height: 13px;
@@ -260,24 +241,22 @@
     .web-row:hover .tab-icon-dot, .web-row.locked-row .tab-icon-dot {
       background: var(--neon-green);
       box-shadow: 0 0 8px var(--neon-green);
-      transform: scale(1.25);
+      transform: scale(1.2);
     }
 
     .web-row.row-skipped .tab-icon-dot { background: var(--neon-red); }
 
-    .row-title { font-size: 11px; color: var(--fg-white); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .row-title { font-size: 10.5px; color: var(--fg-white); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .has-doc-badge { font-size: 8px; color: var(--neon-green); border: 1px solid var(--neon-green); padding: 0 3px; border-radius: 3px; margin-left: 4px; }
 
-    /* ======================================================================
-       THE 4-COLOR NEON SIDELINE DRAWER (BLACK, WHITE, NEON GREEN, NEON RED)
-       ====================================================================== */
     .neon-sideline {
-      width: 220px;
+      width: 228px;
       height: 100%;
       background: #040404;
       position: relative;
       display: flex;
       flex-direction: column;
-      padding: 10px 10px 10px 13px;
+      padding: 9px 10px 9px 12px;
       overflow-y: auto;
       border-left: 1px solid var(--border-subtle);
     }
@@ -298,28 +277,29 @@
       background: var(--pulse-gradient);
       background-size: 200% 200%;
       animation: pulseFlow 2.4s ease infinite;
-      margin-bottom: 7px;
+      margin-bottom: 6px;
       flex-shrink: 0;
     }
 
-    .sideline-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+    .sideline-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; }
     .sideline-domain { font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: var(--neon-green); }
-    .sideline-stream-tag { font-size: 8px; color: var(--fg-muted); border: 1px solid var(--border-subtle); padding: 1px 4px; border-radius: 3px; }
+    .sideline-stream-tag { font-size: 7.5px; color: var(--fg-muted); border: 1px solid var(--border-subtle); padding: 1px 3px; border-radius: 3px; }
     .sideline-close { background: transparent; border: 1px solid var(--border-subtle); color: var(--fg-white); font-size: 9px; padding: 1px 5px; border-radius: 4px; cursor: pointer; }
 
-    .sideline-title { font-size: 11px; font-weight: 600; color: var(--fg-white); line-height: 1.3; margin-bottom: 3px; }
-    .sideline-url { font-size: 9px; color: var(--neon-green); text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; margin-bottom: 7px; }
+    .sideline-title { font-size: 10.5px; font-weight: 600; color: var(--fg-white); line-height: 1.3; margin-bottom: 3px; }
+    .sideline-url { font-size: 8.5px; color: var(--neon-green); text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; margin-bottom: 6px; }
 
     .neon-section-label {
       display: flex; justify-content: space-between; align-items: center;
-      font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px;
-      color: var(--fg-white); margin: 5px 0 4px;
+      font-size: 8.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px;
+      color: var(--fg-white); margin: 5px 0 3px;
     }
 
     .sideline-summary {
-      font-size: 10px; line-height: 1.42; color: var(--fg-white);
+      font-size: 9.5px; line-height: 1.38; color: var(--fg-white);
       background: #080808; border: 1px solid rgba(0, 255, 136, 0.35);
-      border-radius: 6px; padding: 6px 7px; margin-bottom: 6px; user-select: text;
+      border-radius: 5px; padding: 5px 6px; margin-bottom: 5px; user-select: text;
+      max-height: 90px; overflow-y: auto;
     }
 
     .sideline-summary.skipped-box {
@@ -327,32 +307,30 @@
       color: var(--neon-red);
     }
 
-    .neon-chips-wrap { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; }
+    .neon-chips-wrap { display: flex; flex-direction: column; gap: 3px; margin-bottom: 5px; }
     .neon-link-chip {
-      display: flex; justify-content: space-between; align-items: center; padding: 4px 7px;
-      font-size: 9.5px; color: var(--fg-white); text-decoration: none; border-radius: 5px;
+      display: flex; justify-content: space-between; align-items: center; padding: 3px 6px;
+      font-size: 9px; color: var(--fg-white); text-decoration: none; border-radius: 4px;
       background: #080808; border: 1px solid var(--border-subtle); transition: all 0.14s ease;
     }
     .neon-link-chip:hover { border-color: var(--neon-green); color: var(--neon-green); box-shadow: 0 0 8px var(--neon-green-dim); }
 
-    .cal-mini-row { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: 4px; }
+    .cal-mini-row { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; margin-top: 3px; }
 
-    /* BOTTOM BAR */
     .bottom-bar {
       display: flex; align-items: center; justify-content: space-between;
-      padding: 8px 12px; border-top: 1px solid var(--border-subtle); background: var(--bg-black); gap: 6px;
+      padding: 7px 11px; border-top: 1px solid var(--border-subtle); background: var(--bg-black); gap: 5px;
     }
-    .bottom-left { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--fg-muted); }
-    .bottom-right { display: flex; gap: 4px; }
+    .bottom-left { display: flex; align-items: center; gap: 5px; font-size: 9.5px; color: var(--fg-muted); }
+    .bottom-right { display: flex; gap: 4px; align-items: center; }
 
-    /* PAGE 2: FILE STUDIO & SEMANTIC SEARCH */
-    .studio-body { padding: 10px 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
-    .studio-card { border: 1px solid var(--border-subtle); border-radius: 7px; padding: 9px 10px; background: var(--bg-panel); }
-    .studio-title { font-size: 11px; font-weight: 600; color: var(--fg-white); margin-bottom: 3px; display: flex; justify-content: space-between; }
-    .studio-sub { font-size: 9.5px; color: var(--fg-muted); line-height: 1.38; margin-bottom: 7px; }
+    .studio-body { padding: 9px 11px; overflow-y: auto; display: flex; flex-direction: column; gap: 7px; }
+    .studio-card { border: 1px solid var(--border-subtle); border-radius: 6px; padding: 8px 9px; background: var(--bg-panel); }
+    .studio-title { font-size: 10.5px; font-weight: 600; color: var(--fg-white); margin-bottom: 2px; display: flex; justify-content: space-between; }
+    .studio-sub { font-size: 9px; color: var(--fg-muted); line-height: 1.35; margin-bottom: 6px; }
     .drop-box {
-      border: 1px dashed var(--border-white); border-radius: 6px; padding: 11px;
-      text-align: center; font-size: 10.5px; color: var(--fg-white); cursor: pointer; transition: all 0.15s ease;
+      border: 1px dashed var(--border-white); border-radius: 5px; padding: 10px;
+      text-align: center; font-size: 10px; color: var(--fg-white); cursor: pointer; transition: all 0.15s ease;
     }
     .drop-box:hover { border-color: var(--neon-green); background: var(--neon-green-dim); color: var(--neon-green); }
   </style>
@@ -363,15 +341,14 @@
       <button id="btn-page-collection" class="btn-white active-page">1. Collection</button>
       <button id="btn-page-studio" class="btn-white">2. File Studio</button>
     </div>
-    <div style="display:flex; gap:4px; align-items:center;">
+    <div style="display:flex; gap:3px; align-items:center;">
+      <button id="btn-toggle-doc-summary" class="btn-ghost active-green" title="Include extracted page summaries in exported documents">+ Doc Summaries</button>
       <button id="btn-view-mode" class="btn-ghost" title="Toggle Grouped by Website vs Flat List">By Website</button>
       <button id="btn-hide-skipped" class="btn-ghost" title="Hide Skipped Websites">Hide Skipped</button>
-      <button id="btn-quiet-mode" class="btn-ghost" title="Toggle Soft Contrast Mode">Quiet</button>
     </div>
   </header>
 
   <div class="pages-viewport">
-    <!-- PAGE 1: COLLECTION & SIDELINE PREVIEW -->
     <section id="page-collection" class="page-screen">
       <div class="sub-controls">
         <div class="source-tabs">
@@ -388,7 +365,6 @@
       <div class="collection-stage">
         <div id="collection-list" class="collection-list"></div>
 
-        <!-- 4-COLOR NEON SIDELINE DRAWER -->
         <aside id="neon-sideline" class="neon-sideline hidden">
           <div class="sideline-top-bar"></div>
           <div class="sideline-header">
@@ -399,24 +375,24 @@
           <div id="side-title" class="sideline-title">Page Title</div>
           <a id="side-url" class="sideline-url" href="#" target="_blank" rel="noopener noreferrer">https://...</a>
 
-          <div style="display:flex; gap:4px; margin-bottom:6px;">
+          <div style="display:flex; gap:3px; margin-bottom:5px;">
             <button id="btn-page-useful" class="micro-toggle" style="flex:1;">★ Useful</button>
             <button id="btn-page-skip" class="micro-toggle" style="flex:1;">✕ Skip</button>
-            <button id="btn-page-reset" class="micro-toggle" title="Inherit Website Rule">Reset</button>
+            <button id="btn-include-in-doc" class="micro-toggle active-saved" style="flex:1.2;" title="Force include or exclude page summary in exported document">+ In Doc</button>
           </div>
 
           <div class="neon-section-label">
             <span>Live Summary</span>
-            <span id="side-words" style="color:var(--neon-green); font-size:8.5px;">0 words</span>
+            <span id="side-words" style="color:var(--neon-green); font-size:8px;">0 words</span>
           </div>
           <div id="side-summary" class="sideline-summary">Hovering page...</div>
 
-          <div class="neon-section-label"><span>Instant Web Lookups</span></div>
+          <div class="neon-section-label"><span>Instant Web Lookups (5)</span></div>
           <div id="side-links" class="neon-chips-wrap"></div>
 
           <div class="neon-section-label">
             <span>45m Study Block</span>
-            <select id="cal-offset" style="background:#000; color:#fff; border:1px solid var(--border-subtle); font-size:8.5px; border-radius:3px;">
+            <select id="cal-offset" style="background:#000; color:#fff; border:1px solid var(--border-subtle); font-size:8px; border-radius:3px;">
               <option value="15">In 15m</option>
               <option value="60" selected>In 1h</option>
               <option value="180">In 3h</option>
@@ -438,30 +414,29 @@
           <span id="selected-counter">0 selected</span>
         </div>
         <div class="bottom-right">
-          <button id="btn-save-close" class="btn-white" title="Download numbered .txt and close selected">Save &amp; Close</button>
-          <button id="btn-save-txt" class="btn-ghost" title="Download numbered .txt">.TXT</button>
-          <button id="btn-save-md" class="btn-ghost" title="Download Markdown ledger">.MD</button>
+          <button id="btn-save-close" class="btn-white" title="Download document and close selected tabs">Save &amp; Close</button>
+          <button id="btn-save-txt" class="btn-ghost" title="Download .txt">.TXT</button>
+          <button id="btn-save-md" class="btn-ghost" title="Download .md notes">.MD</button>
           <button id="btn-save-ics-batch" class="btn-ghost" style="border-color:var(--neon-green); color:var(--neon-green);" title="Export selected as batch .ICS study block">.ICS</button>
           <button id="btn-remove-only" class="btn-ghost" style="border-color:var(--neon-red); color:var(--neon-red);" title="Close or remove selected">Remove</button>
         </div>
       </footer>
     </section>
 
-    <!-- PAGE 2: FILE STUDIO (DEDUPLICATOR, TAB MATCHER & SEMANTIC VECTOR SEARCH) -->
     <section id="page-studio" class="page-screen hidden">
       <div class="studio-body">
         <div class="studio-card">
           <div class="studio-title">
             <span>1. In-File &amp; Cross-File Duplicate Cleaner</span>
-            <span style="color:var(--neon-green); font-size:9px;">.TXT &amp; .MD</span>
+            <span style="color:var(--neon-green); font-size:8.5px;">.TXT &amp; .MD</span>
           </div>
           <div class="studio-sub">Drop one or multiple lists to detect duplicate URLs and prefix-to-suffix title collisions across files.</div>
           <div id="studio-drop-zone" class="drop-box">
             Click or Drop .TXT / .MD Files Here
             <input type="file" id="studio-file-input" multiple accept=".txt,.md,text/plain,text/markdown" style="display:none;">
           </div>
-          <div id="studio-stats" style="font-size:10px; color:var(--neon-green); margin-top:7px;" class="hidden"></div>
-          <div style="display:flex; gap:5px; margin-top:7px;">
+          <div id="studio-stats" style="font-size:9.5px; color:var(--neon-green); margin-top:6px;" class="hidden"></div>
+          <div style="display:flex; gap:4px; margin-top:6px;">
             <button id="btn-confirm-dedup" class="btn-white" style="flex:1;" disabled>Confirm &amp; Remove Duplicates</button>
             <button id="btn-dl-clean-txt" class="btn-ghost" disabled>Clean .TXT</button>
             <button id="btn-dl-clean-md" class="btn-ghost" disabled>Clean .MD</button>
@@ -470,8 +445,8 @@
 
         <div class="studio-card">
           <div class="studio-title"><span>2. Compare Uploaded List with Browser Items</span></div>
-          <div style="display:flex; gap:5px; align-items:center; margin:5px 0;">
-            <select id="match-mode" class="search-input" style="width:115px;">
+          <div style="display:flex; gap:4px; align-items:center; margin:4px 0;">
+            <select id="match-mode" class="search-input" style="width:110px;">
               <option value="both" selected>Title or URL</option>
               <option value="title">Title Only</option>
               <option value="url">URL Only</option>
@@ -480,24 +455,24 @@
             <button id="btn-match-filter" class="btn-ghost" disabled>Only Matches</button>
             <button id="btn-match-highlight" class="btn-ghost" disabled>Highlight</button>
           </div>
-          <div id="match-summary" style="font-size:9.5px; color:var(--fg-muted);">Upload a file above to cross-match against open tabs or bookmarks.</div>
+          <div id="match-summary" style="font-size:9px; color:var(--fg-muted);">Upload a file above to cross-match against open tabs or bookmarks.</div>
         </div>
 
         <div class="studio-card">
           <div class="studio-title">
             <span>3. Semantic Topic &amp; Vector Search</span>
-            <span id="vector-engine-tag" style="color:var(--neon-green); font-size:9px;">READY</span>
+            <span id="vector-engine-tag" style="color:var(--neon-green); font-size:8.5px;">READY</span>
           </div>
-          <div style="display:flex; gap:5px; margin-top:4px;">
+          <div style="display:flex; gap:4px; margin-top:4px;">
             <input type="text" id="vector-query-input" class="search-input" style="flex:1;" placeholder="Query concepts across open tabs...">
             <button id="btn-vector-search" class="btn-white">Search</button>
           </div>
-          <div id="vector-results" style="font-size:9.5px; color:var(--fg-muted); margin-top:6px; display:flex; flex-direction:column; gap:4px;"></div>
+          <div id="vector-results" style="font-size:9px; color:var(--fg-muted); margin-top:5px; display:flex; flex-direction:column; gap:3px;"></div>
         </div>
 
         <div class="studio-card">
           <div class="studio-title"><span>Detected Duplicate Collisions</span></div>
-          <div id="studio-dup-list" style="font-size:9.5px; color:var(--fg-muted); display:flex; flex-direction:column; gap:4px; margin-top:4px;">
+          <div id="studio-dup-list" style="font-size:9px; color:var(--fg-muted); display:flex; flex-direction:column; gap:3px; margin-top:4px;">
             No files scanned yet.
           </div>
         </div>
