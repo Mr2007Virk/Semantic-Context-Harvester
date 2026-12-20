@@ -751,6 +751,115 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                         except Exception as exc:
                             record("T9b", "Clean .TXT export of site (c) pair contains both distinct URLs", "denied", "ERROR", str(exc))
 
+                    # T10 (settings migration in denied build: backup, row-skipped scoping, idempotence)
+                    if "T10" in expected_map:
+                        try:
+                            seeded_orig = {
+                                "page_overrides": {
+                                    f"{fx['base']}/page": {"status": "skip"},
+                                    f"{fx['base']}/spa": {"status": "skip"},
+                                }
+                            }
+                            await pop.evaluate(
+                                """async (seeded) => {
+                                  localStorage.removeItem('sch_studio_registry_v4');
+                                  localStorage.removeItem('sch_studio_registry_v4_backup_pre_v2');
+                                  await chrome.storage.local.remove([
+                                    'sch_studio_registry_v4',
+                                    'sch_studio_registry_v4_backup_pre_v2'
+                                  ]);
+                                  await chrome.storage.local.set({ sch_studio_registry_v4: seeded });
+                                }""",
+                                seeded_orig
+                            )
+                            await pop.reload(wait_until="domcontentloaded")
+                            for _ in range(12):
+                                ready = await pop.evaluate(
+                                    "() => typeof state !== 'undefined' && Array.isArray(state.items) && state.items.length >= 5"
+                                )
+                                if ready:
+                                    break
+                                await pop.wait_for_timeout(150)
+
+                            await req_el(pop, "#collection-list")
+                            await req_state_array(pop, "items")
+                            if not await pop.evaluate("() => typeof state !== 'undefined' && Boolean(state.settings)"):
+                                raise MissingTargetError("Missing state.settings after reload")
+
+                            mig_check = await pop.evaluate(
+                                """async () => {
+                                  const st = await chrome.storage.local.get([
+                                    'sch_studio_registry_v4',
+                                    'sch_studio_registry_v4_backup_pre_v2'
+                                  ]);
+                                  return {
+                                    settings: JSON.parse(JSON.stringify(state.settings)),
+                                    stored: st.sch_studio_registry_v4 || null,
+                                    backup: st.sch_studio_registry_v4_backup_pre_v2 || null
+                                  };
+                                }"""
+                            )
+
+                            target_urls = {
+                                "lower_page": f"{fx['base']}/page",
+                                "upper_page": f"{fx['base']}/Page",
+                                "spa_ov": f"{fx['base']}/spa#overview",
+                                "spa_det": f"{fx['base']}/spa#details",
+                            }
+                            row_skipped = {}
+                            for label, turl in target_urls.items():
+                                item_id = await pop.evaluate(
+                                    "(u) => { const x = state.items.find(i => i.url === u); return x ? String(x.id) : null; }",
+                                    turl
+                                )
+                                if not item_id:
+                                    raise MissingTargetError(f"T10 sub-step b: Missing item for {turl} in state.items")
+                                r_loc = await req_row_by_item_id(pop, item_id)
+                                row_skipped[label] = await r_loc.evaluate("(el) => el.classList.contains('row-skipped')")
+
+                            b_errs = []
+                            if mig_check["settings"].get("schema_version") != 2:
+                                b_errs.append(f"schema_version={mig_check['settings'].get('schema_version')}")
+                            if mig_check["backup"] != seeded_orig:
+                                b_errs.append(f"backup={mig_check['backup']} != seeded")
+                            if not row_skipped["lower_page"]:
+                                b_errs.append("/page missing row-skipped")
+                            if row_skipped["upper_page"]:
+                                b_errs.append("/Page unexpectedly has row-skipped")
+                            if row_skipped["spa_ov"] or row_skipped["spa_det"]:
+                                b_errs.append(f"spa fragments unexpectedly skipped ({row_skipped['spa_ov']}, {row_skipped['spa_det']})")
+
+                            if b_errs:
+                                record("T10", "Settings v2 migration, pre_v2 backup, row-skipped scoping & idempotence", "denied", "FAIL", "Sub-step b failed: " + "; ".join(b_errs))
+                            else:
+                                await pop.reload(wait_until="domcontentloaded")
+                                for _ in range(12):
+                                    ready2 = await pop.evaluate(
+                                        "() => typeof state !== 'undefined' && Array.isArray(state.items) && state.items.length >= 5"
+                                    )
+                                    if ready2:
+                                        break
+                                    await pop.wait_for_timeout(150)
+
+                                mig_check_2 = await pop.evaluate(
+                                    """async () => {
+                                      const st = await chrome.storage.local.get([
+                                        'sch_studio_registry_v4',
+                                        'sch_studio_registry_v4_backup_pre_v2'
+                                      ]);
+                                      return {
+                                        settings: JSON.parse(JSON.stringify(state.settings)),
+                                        backup: st.sch_studio_registry_v4_backup_pre_v2 || null
+                                      };
+                                    }"""
+                                )
+                                if mig_check_2["settings"] != mig_check["settings"] or mig_check_2["backup"] != mig_check["backup"]:
+                                    record("T10", "Settings v2 migration, pre_v2 backup, row-skipped scoping & idempotence", "denied", "FAIL", "Sub-step c failed: settings or backup changed on second reload")
+                                else:
+                                    record("T10", "Settings v2 migration, pre_v2 backup, row-skipped scoping & idempotence", "denied", "PASS", "schema_version=2, backup verified, /page skipped only, reload idempotent")
+                        except Exception as exc:
+                            record("T10", "Settings v2 migration, pre_v2 backup, row-skipped scoping & idempotence", "denied", "ERROR", str(exc))
+
                     console_errors.extend(f"[denied:console] {m}" for m in tel["console_errors"])
                     console_errors.extend(f"[denied:pageerror] {m}" for m in tel["page_errors"])
                 finally:
@@ -784,7 +893,7 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                 finally:
                     await ctx_g.close()
 
-            order = {"T1": 1, "T2": 2, "T3": 3, "T4": 4, "T4b": 5, "T5": 6, "T6-denied": 7, "T6-granted": 8, "T7": 9, "T8": 10, "T9": 11, "T9b": 12}
+            order = {"T1": 1, "T2": 2, "T3": 3, "T4": 4, "T4b": 5, "T5": 6, "T6-denied": 7, "T6-granted": 8, "T7": 9, "T8": 10, "T9": 11, "T9b": 12, "T10": 13}
             results.sort(key=lambda r: order.get(r["id"], 99))
             return {
                 "chromium_version": chromium_version,

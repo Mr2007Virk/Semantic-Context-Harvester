@@ -2,7 +2,7 @@ const {
   getHostname,
   normalizeUrl,
   normalizeTitle,
-  windowSignature,
+  migrateSettings,
   formatICSDate,
   buildICS,
   escapeHTML,
@@ -31,6 +31,7 @@ const state = {
   uploadedRawEntries: [],
   deduplicatedEntries: [],
   settings: {
+    schema_version: 2,
     domain_preferences: {},
     page_overrides: {},
     hide_skipped: false,
@@ -46,23 +47,104 @@ document.addEventListener('DOMContentLoaded', async () => {
 });
 
 async function loadSettings() {
+  const REG_KEY = 'sch_studio_registry_v4';
+  const BACKUP_KEY = 'sch_studio_registry_v4_backup_pre_v2';
+
+  let lsObj = null;
+  let localHasBackup = false;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) Object.assign(state.settings, JSON.parse(raw));
-    if (chrome?.storage?.local) {
-      const s = await chrome.storage.local.get([STORAGE_KEY]);
-      if (s && s[STORAGE_KEY]) Object.assign(state.settings, s[STORAGE_KEY]);
+    localHasBackup = localStorage.getItem(BACKUP_KEY) !== null;
+    const raw = localStorage.getItem(REG_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        lsObj = parsed;
+      }
     }
-  } catch (e) { console.warn(e); }
-  applyTopUI();
+  } catch (_) {}
+
+  let chromeObj = null;
+  let chromeHasBackup = false;
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+    try {
+      const res = await chrome.storage.local.get([REG_KEY, BACKUP_KEY]);
+      if (res && res[BACKUP_KEY] !== undefined) {
+        chromeHasBackup = true;
+      }
+      if (res && res[REG_KEY] && typeof res[REG_KEY] === 'object' && !Array.isArray(res[REG_KEY])) {
+        chromeObj = res[REG_KEY];
+      }
+    } catch (_) {}
+  }
+
+  if (!lsObj && !chromeObj) {
+    const fresh = migrateSettings(state.settings);
+    state.settings = fresh.settings;
+    await saveSettings();
+  if (typeof applyTopUI === 'function') applyTopUI();
+    return state.settings;
+  }
+
+  let mergedOld;
+  if (lsObj && chromeObj) {
+    mergedOld = Object.assign({}, lsObj, chromeObj);
+    if (lsObj.domain_preferences || chromeObj.domain_preferences) {
+      mergedOld.domain_preferences = Object.assign({}, lsObj.domain_preferences || {}, chromeObj.domain_preferences || {});
+    }
+    if (lsObj.page_overrides || chromeObj.page_overrides) {
+      mergedOld.page_overrides = Object.assign({}, lsObj.page_overrides || {}, chromeObj.page_overrides || {});
+    }
+  } else {
+    mergedOld = JSON.parse(JSON.stringify(chromeObj || lsObj));
+  }
+
+  const needsPreV2Backup = !(typeof mergedOld.schema_version === 'number' && mergedOld.schema_version >= 2);
+  if (needsPreV2Backup) {
+    const untouchedBackup = JSON.parse(JSON.stringify(mergedOld));
+    if (!localHasBackup) {
+      try {
+        localStorage.setItem(BACKUP_KEY, JSON.stringify(untouchedBackup));
+      } catch (_) {}
+    }
+    if (!chromeHasBackup && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      try {
+        await chrome.storage.local.set({ [BACKUP_KEY]: untouchedBackup });
+      } catch (_) {}
+    }
+  }
+
+  const migrated = migrateSettings(mergedOld);
+  state.settings = Object.assign({}, state.settings, migrated.settings);
+  state.settings.domain_preferences = migrated.settings.domain_preferences;
+  state.settings.page_overrides = migrated.settings.page_overrides;
+  state.settings.schema_version = 2;
+
+  if (migrated.changed) {
+    await saveSettings();
+  }
+  if (typeof applyTopUI === 'function') applyTopUI();
+  if (typeof renderCollection === 'function' && Array.isArray(state.items) && state.items.length > 0) {
+    renderCollection();
+  }
+  return state.settings;
 }
 
 async function saveSettings() {
+  const REG_KEY = 'sch_studio_registry_v4';
+  if (!state.settings || typeof state.settings !== 'object') {
+    state.settings = { schema_version: 2, domain_preferences: {}, page_overrides: {} };
+  }
+  if (!state.settings.schema_version) {
+    state.settings.schema_version = 2;
+  }
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state.settings));
-    if (chrome?.storage?.local) await chrome.storage.local.set({ [STORAGE_KEY]: state.settings });
-  } catch (e) { console.warn(e); }
-  applyTopUI();
+    localStorage.setItem(REG_KEY, JSON.stringify(state.settings));
+  } catch (_) {}
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+    try {
+      await chrome.storage.local.set({ [REG_KEY]: state.settings });
+    } catch (_) {}
+  }
 }
 
 function applyTopUI() {
@@ -129,7 +211,7 @@ function getVisibleItems() {
   const seenSigs = new Set();
   const out = [];
   for (const item of state.items) {
-    const sig = windowSignature(item.title, item.url);
+    const sig = (normalizeUrl(item.url) || Symbol());
     if (seenSigs.has(sig)) continue;
     seenSigs.add(sig);
 
@@ -468,7 +550,7 @@ async function handleStudioUpload(fileList) {
   const groups = new Map();
   const unique = [];
   for (const entry of raw) {
-    const sig = windowSignature(entry.title, entry.url);
+    const sig = (normalizeUrl(entry.url) || Symbol());
     if (!groups.has(sig)) { groups.set(sig, [entry]); unique.push(entry); }
     else groups.get(sig).push(entry);
   }

@@ -2,7 +2,7 @@
   "name": "semantic-context-harvester",
   "private": true,
   "scripts": {
-    "test": "node --test toolkit/tests/*.test.js"
+    "test": "node --test"
   },
   "engines": {
     "node": ">=18"

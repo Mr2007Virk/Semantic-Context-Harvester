@@ -11,20 +11,100 @@ function getHostname(url) {
   try { return new URL(url).hostname.replace(/^www\./i, '') || 'local.page'; } catch { return 'local.page'; }
 }
 
-function normalizeUrl(url) {
+function legacyNormalizeUrl(url) {
   if (!url) return '';
   return String(url).trim().toLowerCase().split('#')[0].replace(/\/$/, '');
+}
+
+// Y5: Canonical URL identity preserving path case, percent-encoding, query order, and #fragment.
+function normalizeUrl(input) {
+  if (!input) return '';
+  const trimmed = String(input).trim();
+  if (!trimmed) return '';
+  let u;
+  try {
+    u = new URL(trimmed);
+  } catch (_) {
+    return trimmed;
+  }
+  const pathPart = u.pathname === '/' ? '' : u.pathname.replace(/\/$/, '');
+  if (u.origin !== 'null') {
+    return u.origin + pathPart + u.search + u.hash;
+  }
+  const prefix = u.href.startsWith(u.protocol + '//')
+    ? u.protocol + '//' + u.host.toLowerCase()
+    : u.protocol;
+  return prefix + pathPart + u.search + u.hash;
+}
+
+// Y7: Pure settings migration to schema_version 2.
+function migrateSettings(settings) {
+  const src = (settings && typeof settings === 'object' && !Array.isArray(settings)) ? settings : {};
+  const out = JSON.parse(JSON.stringify(src));
+  let changed = (out.schema_version !== 2);
+  const collisions = [];
+
+  if (!out.domain_preferences || typeof out.domain_preferences !== 'object' || Array.isArray(out.domain_preferences)) {
+    if (out.domain_preferences !== undefined) changed = true;
+    out.domain_preferences = {};
+  }
+
+  const rawOverrides = (src.page_overrides && typeof src.page_overrides === 'object' && !Array.isArray(src.page_overrides))
+    ? src.page_overrides
+    : {};
+  if (!src.page_overrides || typeof src.page_overrides !== 'object' || Array.isArray(src.page_overrides)) {
+    if (src.page_overrides !== undefined) changed = true;
+  }
+
+  const newOverrides = {};
+  const originKeys = {};
+
+  function isSkip(val) {
+    if (val === 'skip') return true;
+    return Boolean(val && typeof val === 'object' && val.status === 'skip');
+  }
+
+  for (const oldKey of Object.keys(rawOverrides)) {
+    const clonedVal = JSON.parse(JSON.stringify(rawOverrides[oldKey]));
+    const newKey = normalizeUrl(oldKey);
+    if (!newKey) {
+      changed = true;
+      continue;
+    }
+    if (newKey !== oldKey) {
+      changed = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(newOverrides, newKey)) {
+      changed = true;
+      const existingVal = newOverrides[newKey];
+      if (!isSkip(existingVal) && isSkip(clonedVal)) {
+        newOverrides[newKey] = clonedVal;
+      }
+      originKeys[newKey].push(oldKey);
+      collisions.push({
+        key: newKey,
+        keys: originKeys[newKey].slice(),
+        keptStatus: isSkip(newOverrides[newKey]) ? 'skip' : (newOverrides[newKey] && newOverrides[newKey].status) || newOverrides[newKey]
+      });
+    } else {
+      newOverrides[newKey] = clonedVal;
+      originKeys[newKey] = [oldKey];
+    }
+  }
+
+  out.page_overrides = newOverrides;
+  out.schema_version = 2;
+
+  return {
+    settings: out,
+    changed: changed,
+    collisions: collisions
+  };
 }
 
 function normalizeTitle(title) {
   if (!title) return '';
   return String(title).trim().toLowerCase().replace(/\s+/g, ' ');
-}
-
-function windowSignature(title, url) {
-  const t = normalizeTitle(title);
-  const u = normalizeUrl(url);
-  return `${getHostname(url)}::${t.slice(0, 24)}::${u.length > 32 ? u.slice(-32) : u}`;
 }
 
 function formatICSDate(date) { return date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, ''); }
@@ -91,8 +171,9 @@ function formatMd(entries, date) {
   return {
     getHostname,
     normalizeUrl,
+    legacyNormalizeUrl,
     normalizeTitle,
-    windowSignature,
+    migrateSettings,
     formatICSDate,
     buildICS,
     escapeHTML,
