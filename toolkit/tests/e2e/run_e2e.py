@@ -396,7 +396,7 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                     try:
                         await (await req_el(pop, "#btn-page-studio")).click()
                         await pop.wait_for_timeout(150)
-                        finp = await req_el(pop, "#page-studio input[type='file']")
+                        finp = await req_el(pop, "#studio-file-input")
                         b_txt = await req_el(pop, "#btn-dl-clean-txt")
                         eb, db = len(tel["page_errors"]), len(tel["downloads"])
                         await set_studio_file(finp, txt_3)
@@ -460,7 +460,7 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                     # T4
                     try:
                         await (await req_el(pop, "#btn-page-studio")).click()
-                        finp = await req_el(pop, "#page-studio input[type='file']")
+                        finp = await req_el(pop, "#studio-file-input")
                         await set_studio_file(finp, md_legacy)
                         await pop.wait_for_timeout(250)
                         await req_state_array(pop, "uploadedRawEntries")
@@ -505,7 +505,7 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                             rt_md = up_dir / "roundtrip.md"
                             shutil.copy2(dlp, rt_md)
                             await (await req_el(pop, "#btn-page-studio")).click()
-                            finp = await req_el(pop, "#page-studio input[type='file']")
+                            finp = await req_el(pop, "#studio-file-input")
                             await set_studio_file(finp, rt_md)
                             await pop.wait_for_timeout(250)
                             await req_state_array(pop, "uploadedRawEntries")
@@ -709,7 +709,7 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                     # T9
                     try:
                         await (await req_el(pop, "#btn-page-studio")).click()
-                        finp = await req_el(pop, "#page-studio input[type='file']")
+                        finp = await req_el(pop, "#studio-file-input")
                         await set_studio_file(finp, txt_site_c)
                         await pop.wait_for_timeout(250)
                         await req_state_array(pop, "uploadedRawEntries")
@@ -726,7 +726,7 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                     if "T9b" in expected_map:
                         try:
                             await (await req_el(pop, "#btn-page-studio")).click()
-                            finp = await req_el(pop, "#page-studio input[type='file']")
+                            finp = await req_el(pop, "#studio-file-input")
                             b_txt = await req_el(pop, "#btn-dl-clean-txt")
                             eb, db = len(tel["page_errors"]), len(tel["downloads"])
                             await set_studio_file(finp, txt_site_c)
@@ -859,6 +859,34 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                                     record("T10", "Settings v2 migration, pre_v2 backup, row-skipped scoping & idempotence", "denied", "PASS", "schema_version=2, backup verified, /page skipped only, reload idempotent")
                         except Exception as exc:
                             record("T10", "Settings v2 migration, pre_v2 backup, row-skipped scoping & idempotence", "denied", "ERROR", str(exc))
+
+                    # T11
+                    try:
+                        await (await req_el(pop, "#btn-page-collection")).click()
+                        hb = await req_el(pop, "#btn-hide-skipped")
+                        db = await req_el(pop, "#btn-toggle-doc-summary")
+                        r0 = await hb.evaluate("(el) => el.classList.contains('active-red')")
+                        await hb.click()
+                        await pop.wait_for_timeout(200)
+                        r1 = await hb.evaluate("(el) => el.classList.contains('active-red')")
+                        await hb.click()
+                        await pop.wait_for_timeout(200)
+                        r2 = await hb.evaluate("(el) => el.classList.contains('active-red')")
+                        l0 = (await db.inner_text()).strip()
+                        await db.click()
+                        await pop.wait_for_timeout(100)
+                        l1 = (await db.inner_text()).strip()
+                        await db.click()
+                        await pop.wait_for_timeout(100)
+                        l2 = (await db.inner_text()).strip()
+                        if r1 == r0 or r2 != r0:
+                            record("T11", "Toolbar toggles update UI (#btn-hide-skipped .active-red, #btn-toggle-doc-summary label)", "denied", "FAIL", f"#btn-hide-skipped active-red did not toggle ({r0}->{r1}->{r2})")
+                        elif l1 == l0 or l2 != l0:
+                            record("T11", "Toolbar toggles update UI (#btn-hide-skipped .active-red, #btn-toggle-doc-summary label)", "denied", "FAIL", f"#btn-toggle-doc-summary label did not toggle ({l0!r}->{l1!r}->{l2!r})")
+                        else:
+                            record("T11", "Toolbar toggles update UI (#btn-hide-skipped .active-red, #btn-toggle-doc-summary label)", "denied", "PASS", f"active-red ({r0}->{r1}->{r2}) and label ({l0!r}->{l1!r}) toggled")
+                    except Exception as exc:
+                        record("T11", "Toolbar toggles update UI (#btn-hide-skipped .active-red, #btn-toggle-doc-summary label)", "denied", "ERROR", str(exc))
 
                     console_errors.extend(f"[denied:console] {m}" for m in tel["console_errors"])
                     console_errors.extend(f"[denied:pageerror] {m}" for m in tel["page_errors"])

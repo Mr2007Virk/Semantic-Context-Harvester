@@ -53,35 +53,36 @@ async function loadSettings() {
   let lsObj = null;
   let localHasBackup = false;
   try {
-    localHasBackup = localStorage.getItem(BACKUP_KEY) !== null;
-    const raw = localStorage.getItem(REG_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        lsObj = parsed;
+    if (typeof localStorage !== 'undefined') {
+      localHasBackup = localStorage.getItem(BACKUP_KEY) !== null;
+      const raw = localStorage.getItem(REG_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) lsObj = parsed;
       }
     }
-  } catch (_) {}
+  } catch (e) {
+    console.warn('[sch] loadSettings:localStorage.get', e);
+  }
 
   let chromeObj = null;
   let chromeHasBackup = false;
   if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
     try {
       const res = await chrome.storage.local.get([REG_KEY, BACKUP_KEY]);
-      if (res && res[BACKUP_KEY] !== undefined) {
-        chromeHasBackup = true;
-      }
+      if (res && res[BACKUP_KEY] !== undefined) chromeHasBackup = true;
       if (res && res[REG_KEY] && typeof res[REG_KEY] === 'object' && !Array.isArray(res[REG_KEY])) {
         chromeObj = res[REG_KEY];
       }
-    } catch (_) {}
+    } catch (e) {
+      console.warn('[sch] loadSettings:chrome.storage.get', e);
+    }
   }
 
   if (!lsObj && !chromeObj) {
     const fresh = migrateSettings(state.settings);
     state.settings = fresh.settings;
     await saveSettings();
-  if (typeof applyTopUI === 'function') applyTopUI();
     return state.settings;
   }
 
@@ -95,56 +96,52 @@ async function loadSettings() {
       mergedOld.page_overrides = Object.assign({}, lsObj.page_overrides || {}, chromeObj.page_overrides || {});
     }
   } else {
-    mergedOld = JSON.parse(JSON.stringify(chromeObj || lsObj));
+    mergedOld = lsObj || chromeObj;
   }
 
-  const needsPreV2Backup = !(typeof mergedOld.schema_version === 'number' && mergedOld.schema_version >= 2);
-  if (needsPreV2Backup) {
-    const untouchedBackup = JSON.parse(JSON.stringify(mergedOld));
-    if (!localHasBackup) {
-      try {
-        localStorage.setItem(BACKUP_KEY, JSON.stringify(untouchedBackup));
-      } catch (_) {}
+  const mig = migrateSettings(mergedOld);
+  if (mig.changed || mergedOld.schema_version !== 2) {
+    const snapshot = JSON.parse(JSON.stringify(mergedOld));
+    try {
+      if (!localHasBackup && typeof localStorage !== 'undefined') {
+        localStorage.setItem(BACKUP_KEY, JSON.stringify(snapshot));
+      }
+      if (!chromeHasBackup && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+        await chrome.storage.local.set({ [BACKUP_KEY]: snapshot });
+      }
+    } catch (e) {
+      console.warn('[sch] loadSettings:backup-abort', e);
+      state.settings = Object.assign({}, state.settings, snapshot);
+      if (!('schema_version' in snapshot)) delete state.settings.schema_version;
+      applyTopUI();
+      return state.settings;
     }
-    if (!chromeHasBackup && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-      try {
-        await chrome.storage.local.set({ [BACKUP_KEY]: untouchedBackup });
-      } catch (_) {}
-    }
-  }
-
-  const migrated = migrateSettings(mergedOld);
-  state.settings = Object.assign({}, state.settings, migrated.settings);
-  state.settings.domain_preferences = migrated.settings.domain_preferences;
-  state.settings.page_overrides = migrated.settings.page_overrides;
-  state.settings.schema_version = 2;
-
-  if (migrated.changed) {
+    state.settings = Object.assign({}, state.settings, mig.settings);
     await saveSettings();
+    return state.settings;
   }
-  if (typeof applyTopUI === 'function') applyTopUI();
-  if (typeof renderCollection === 'function' && Array.isArray(state.items) && state.items.length > 0) {
-    renderCollection();
-  }
+
+  state.settings = Object.assign({}, state.settings, mig.settings);
+  applyTopUI();
   return state.settings;
 }
 
 async function saveSettings() {
-  const REG_KEY = 'sch_studio_registry_v4';
-  if (!state.settings || typeof state.settings !== 'object') {
-    state.settings = { schema_version: 2, domain_preferences: {}, page_overrides: {} };
-  }
-  if (!state.settings.schema_version) {
-    state.settings.schema_version = 2;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.settings));
+    }
+  } catch (e) {
+    console.warn('[sch] saveSettings:localStorage.set', e);
   }
   try {
-    localStorage.setItem(REG_KEY, JSON.stringify(state.settings));
-  } catch (_) {}
-  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-    try {
-      await chrome.storage.local.set({ [REG_KEY]: state.settings });
-    } catch (_) {}
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      await chrome.storage.local.set({ [STORAGE_KEY]: state.settings });
+    }
+  } catch (e) {
+    console.warn('[sch] saveSettings:chrome.storage.set', e);
   }
+  applyTopUI();
 }
 
 function applyTopUI() {
