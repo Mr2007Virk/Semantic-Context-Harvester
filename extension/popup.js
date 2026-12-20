@@ -16,7 +16,9 @@ const {
   buildGoogleCalUrl,
   buildOutlookCalUrl,
   buildYahooCalUrl,
-  togglePageDocInclude
+  togglePageDocInclude,
+  matchesSearchQuery,
+  countWords
 } = SCHLib;
 
 const STORAGE_KEY = 'sch_studio_registry_v4';
@@ -46,9 +48,7 @@ const state = {
     page_overrides: {},
     hide_skipped: false,
     include_doc_summaries: true,
-    page_doc_includes: {},
-    director_endpoint: '/api/director',
-    vector_endpoint: '/api/vector-search'
+    page_doc_includes: {}
   }
 };
 
@@ -178,11 +178,13 @@ async function loadSettings() {
       }
     }
     state.settings = Object.assign({}, state.settings, mig.settings);
+    delete state.settings.director_endpoint; delete state.settings.vector_endpoint;
     await saveSettings();
     return state.settings;
   }
 
   state.settings = Object.assign({}, state.settings, mig.settings);
+  delete state.settings.director_endpoint; delete state.settings.vector_endpoint;
   applyTopUI();
   return state.settings;
 }
@@ -296,7 +298,7 @@ function getVisibleItems() {
     const rule = getEffectiveRule(item);
     if (state.settings.hide_skipped && rule.status === 'skip') continue;
     if (state.filterOnlyMatches && !state.matchedIds.has(item.id)) continue;
-    if (q && !(item.title || '').toLowerCase().includes(q) && !getHostname(item.url).toLowerCase().includes(q)) continue;
+    if (q && !matchesSearchQuery(item, q)) continue;
     out.push(item);
   }
   return out;
@@ -510,7 +512,8 @@ async function scrapeTab(tabId) {
       func: () => {
         const description = document.querySelector('meta[name="description"]')?.content || document.querySelector('meta[property="og:description"]')?.content || '';
         const paragraphs = Array.from(document.querySelectorAll('article p, main p, p')).map(p => p.innerText.replace(/\s+/g, ' ').trim()).filter(t => t.length > 40).slice(0, 4);
-        const wordCount = document.body ? document.body.innerText.trim().split(/\s+/).length : 0;
+        const bodyTxt = document.body ? (document.body.innerText || '').trim() : '';
+        const wordCount = bodyTxt ? bodyTxt.split(/\s+/).length : 0;
         return { description, paragraphs, wordCount };
       }
     });
@@ -725,7 +728,7 @@ function downloadBlob(content, filename, mimeType) {
   const a = document.createElement('a');
   a.href = url; a.download = filename;
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function bindEvents() {
@@ -799,9 +802,18 @@ function bindEvents() {
   dropZone.addEventListener('drop', e => { e.preventDefault(); handleStudioUpload(e.dataTransfer.files); });
 
   document.getElementById('btn-confirm-dedup').addEventListener('click', () => {
-    document.getElementById('btn-dl-clean-txt').disabled = false;
-    document.getElementById('btn-dl-clean-md').disabled = false;
-    document.getElementById('studio-dup-list').innerHTML = `<span style="color:var(--neon-green);">✔ Duplicates removed. Ready to download clean .TXT or .MD above.</span>`;
+    state.uploadedRawEntries = state.deduplicatedEntries.slice();
+    const count = state.deduplicatedEntries.length;
+    const statsEl = document.getElementById('studio-stats');
+    if (statsEl) {
+      statsEl.classList.remove('hidden');
+      statsEl.innerHTML = 'Confirmed <strong>' + count + '</strong> unique items • <strong style="color:var(--neon-green);">0 duplicates remaining</strong>';
+    }
+    document.getElementById('btn-confirm-dedup').disabled = true;
+    document.getElementById('btn-dl-clean-txt').disabled = count === 0;
+    document.getElementById('btn-dl-clean-md').disabled = count === 0;
+    document.getElementById('studio-dup-list').innerHTML = '<span style="color:var(--neon-green);">✔ Duplicates removed. Ready to download clean .TXT or .MD above.</span>';
+    computeBrowserMatches();
   });
   document.getElementById('btn-dl-clean-txt').addEventListener('click', () => downloadBlob(formatTxt(state.deduplicatedEntries), `clean_list.txt`, 'text/plain;charset=utf-8'));
   document.getElementById('btn-dl-clean-md').addEventListener('click', () => downloadBlob(formatMd(state.deduplicatedEntries), `clean_notes.md`, 'text/markdown;charset=utf-8'));
@@ -812,12 +824,12 @@ function bindEvents() {
     switchPage('COLLECTION'); renderCollection();
   });
   document.getElementById('btn-match-filter').addEventListener('click', () => {
-    computeBrowserMatches(); state.filterOnlyMatches = true;
+    computeBrowserMatches(); state.filterOnlyMatches = true; saveSessionState();
     for (const id of state.matchedIds) state.selectedIds.add(id);
     switchPage('COLLECTION'); renderCollection();
   });
   document.getElementById('btn-match-highlight').addEventListener('click', () => {
-    computeBrowserMatches(); state.highlightMatches = true;
+    computeBrowserMatches(); state.highlightMatches = true; saveSessionState();
     switchPage('COLLECTION'); renderCollection();
   });
   document.getElementById('btn-vector-search').addEventListener('click', runSemanticVectorSearch);

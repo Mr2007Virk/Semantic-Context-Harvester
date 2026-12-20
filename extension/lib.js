@@ -112,6 +112,8 @@ function migrateSettings(settings) {
     for (let i = 0; i < incKeys.length - 1000; i++) delete normDocInc[incKeys[i]];
   }
   out.page_doc_includes = normDocInc;
+  if ('director_endpoint' in out) { delete out.director_endpoint; changed = true; }
+  if ('vector_endpoint' in out) { delete out.vector_endpoint; changed = true; }
   out.schema_version = 2;
 
   return { settings: out, changed: changed, collisions: collisions };
@@ -207,7 +209,22 @@ function togglePageDocInclude(mapObj, rawUrl, currentEffective, maxEntries = 100
 }
 
 function escapeHTML(str) {
-  return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return String(str ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function matchesSearchQuery(item, query) {
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q) return true;
+  const title = String(item?.title ?? '').toLowerCase(), rawUrl = String(item?.url ?? '').toLowerCase();
+  const host = getHostname(item?.url || '').toLowerCase();
+  let pathPart = rawUrl;
+  try { const u = new URL(String(item?.url ?? '')); pathPart = (u.pathname + u.search + u.hash).toLowerCase(); } catch (_) {}
+  return title.includes(q) || host.includes(q) || pathPart.includes(q) || rawUrl.includes(q);
+}
+
+function countWords(text) {
+  const t = String(text ?? '').trim();
+  return t ? t.split(/\s+/).length : 0;
 }
 
 // Clean Studio exporters (Step 2b).
@@ -351,6 +368,8 @@ function createRequestGuard() {
     buildGoogleCalUrl,
     buildOutlookCalUrl,
     buildYahooCalUrl,
-    togglePageDocInclude
+    togglePageDocInclude,
+    matchesSearchQuery,
+    countWords
   };
 });
