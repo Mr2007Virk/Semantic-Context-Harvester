@@ -149,6 +149,22 @@ function foldICSLine(line) {
   return chunks.join('\r\n');
 }
 
+function fnv1a32Hex(str) {
+  let h = 0x811c9dc5;
+  const s = String(str ?? '');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function makeDeterministicUid(ev, startDate) {
+  const o = ev || {};
+  const base = normalizeUrl(o.url) || String(o.summary ?? o.title ?? 'study-block').trim();
+  return 'sch-' + fnv1a32Hex(base + '|' + formatICSDate(startDate)) + '@harvester';
+}
+
 function buildICS(events) {
   const stamp = formatICSDate(new Date());
   const rawLines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Semantic Context Harvester//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH'];
@@ -157,7 +173,7 @@ function buildICS(events) {
     const ev = list[i] || {};
     const start = (ev.start instanceof Date && !isNaN(ev.start.getTime())) ? ev.start : new Date();
     const end = (ev.end instanceof Date && !isNaN(ev.end.getTime())) ? ev.end : new Date(start.getTime() + 45 * 60000);
-    const uid = String(ev.uid || ('sch-' + Date.now() + '-' + i + '@harvester'));
+    const uid = ev.uid ? String(ev.uid) : makeDeterministicUid(ev, start);
     const summary = escapeICSText(ev.summary ?? ev.title ?? 'Study Block');
     const description = escapeICSText(ev.description ?? '');
     rawLines.push('BEGIN:VEVENT', 'UID:' + uid, 'DTSTAMP:' + stamp, 'DTSTART:' + formatICSDate(start), 'DTEND:' + formatICSDate(end), 'SUMMARY:' + summary, 'DESCRIPTION:' + description);
@@ -325,6 +341,12 @@ function toOriginPattern(url) {
   } catch (_) { return ''; }
 }
 
+function isCurrentWindowActive(tab, currentWindowId) {
+  if (!tab || tab.active !== true) return false;
+  if (currentWindowId === undefined || currentWindowId === null) return true;
+  return tab.windowId === currentWindowId;
+}
+
 function collectNeededOrigins(items, heldOrigins) {
   const held = new Set(heldOrigins || []), seen = new Set(), out = [];
   for (const it of (items || [])) {
@@ -370,6 +392,9 @@ function createRequestGuard() {
     buildYahooCalUrl,
     togglePageDocInclude,
     matchesSearchQuery,
-    countWords
+    countWords,
+    fnv1a32Hex,
+    makeDeterministicUid,
+    isCurrentWindowActive
   };
 });

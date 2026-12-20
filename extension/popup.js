@@ -18,7 +18,8 @@ const {
   buildYahooCalUrl,
   togglePageDocInclude,
   matchesSearchQuery,
-  countWords
+  countWords,
+  isCurrentWindowActive
 } = SCHLib;
 
 const STORAGE_KEY = 'sch_studio_registry_v4';
@@ -40,6 +41,7 @@ const state = {
   lockedItemId: null,
   scrapeCache: new Map(),
   heldOrigins: new Set(),
+  exportInFlight: false,
   uploadedRawEntries: [],
   deduplicatedEntries: [],
   settings: {
@@ -79,6 +81,16 @@ async function loadSessionState() {
     for (const [id, code] of srcMap) document.getElementById(id)?.classList.toggle('active-pill', code === src);
     return src;
   } catch (e) { console.warn('[sch] session:load', e); return 'TABS'; }
+}
+
+async function getCurrentWindowId() {
+  if (chrome?.windows?.getCurrent) {
+    try { const w = await chrome.windows.getCurrent(); if (w && typeof w.id === 'number') return w.id; } catch (_) {}
+  }
+  if (chrome?.tabs?.query) {
+    try { const act = await chrome.tabs.query({ active: true, currentWindow: true }); if (act && act[0] && typeof act[0].windowId === 'number') return act[0].windowId; } catch (_) {}
+  }
+  return null;
 }
 
 function requestOriginsSync(candidates) {
@@ -259,10 +271,11 @@ async function loadSource(src) {
   state.items = [];
 
   if (src === 'TABS' && chrome?.tabs) {
+    const curWinId = await getCurrentWindowId();
     let tabs = await chrome.tabs.query({ currentWindow: true });
     if (!tabs.some(t => t.url && /^https?:\/\//i.test(t.url))) tabs = await chrome.tabs.query({});
     state.items = tabs.filter(t => t.url && /^https?:\/\//i.test(t.url)).map(t => ({
-      id: 'tab-' + t.id, rawId: t.id, title: t.title || t.url, url: t.url, type: 'TAB', active: Boolean(t.active)
+      id: 'tab-' + t.id, rawId: t.id, title: t.title || t.url, url: t.url, type: 'TAB', active: isCurrentWindowActive(t, curWinId)
     }));
     if (chrome?.permissions?.contains) {
       for (const pat of collectNeededOrigins(state.items, [])) {
@@ -411,16 +424,20 @@ function createWebRow(item) {
 
   row.addEventListener('click', async () => {
     const permP = item.type === 'TAB' ? requestOriginsSync([item]) : Promise.resolve(false);
+    const ctxKey = state.activePage + ':' + state.source + ':' + item.id;
+    const clickTok = sidelineGuard.next(ctxKey);
+    state.activeItem = item;
     state.lockedItemId = state.lockedItemId === item.id ? null : item.id;
     renderCollection();
     await permP;
-    openNeonSideline(item);
+    if (!sidelineGuard.isCurrent(clickTok, state.activePage + ':' + state.source + ':' + (state.activeItem && state.activeItem.id))) return;
+    openNeonSideline(item, clickTok);
   });
 
   return row;
 }
 
-async function openNeonSideline(item) {
+async function openNeonSideline(item, preToken) {
   state.activeItem = item;
   const host = getHostname(item.url);
   const rule = getEffectiveRule(item);
@@ -461,7 +478,7 @@ async function openNeonSideline(item) {
   summaryEl.textContent = 'Extracting page context...';
 
   const ctxKey = state.activePage + ':' + state.source + ':' + item.id;
-  const reqTok = sidelineGuard.next(ctxKey);
+  const reqTok = preToken || sidelineGuard.next(ctxKey);
   let scraped = state.scrapeCache.get(item.id);
   if (!scraped && item.type === 'TAB' && typeof item.rawId === 'number') {
     scraped = await scrapeTab(item.rawId);
@@ -498,7 +515,8 @@ async function scrapeTab(tabId) {
       const all = await chrome.tabs.query({});
       tabInfo = all.find(t => t.id === tabId) || null;
     }
-    if (tabInfo && !tabInfo.active) {
+    const curWinId = await getCurrentWindowId();
+    if (tabInfo && !isCurrentWindowActive(tabInfo, curWinId)) {
       const pat = toOriginPattern(tabInfo.url);
       if (!pat) return { scraped: false, denied: true, reason: 'Unsupported URL scheme.' };
       if (chrome?.permissions?.contains) {
@@ -627,18 +645,22 @@ async function removeBrowserItems(list) {
 }
 
 async function exportAndMaybeClose(fmt, closeAfter, permPromise) {
-  const sel = getSelectedList();
-  if (!sel.length) return;
-  if (permPromise) await permPromise;
-  const d = new Date().toISOString().split('T')[0];
-  if (fmt === 'TXT') downloadBlob(await formatTxtWithContext(sel), 'saved_tabs_dossier_' + d + '.txt', 'text/plain;charset=utf-8');
-  else downloadBlob(await formatMdWithContext(sel), 'saved_notes_dossier_' + d + '.md', 'text/markdown;charset=utf-8');
-  if (closeAfter) {
-    const itemsToClose = [...sel], srcLabel = getSourceLabel(state.source);
-    openConfirmBar('File saved? Close ' + itemsToClose.length + ' items now? (' + srcLabel + ')', async () => {
-      await removeBrowserItems(itemsToClose);
-      await loadSource(state.source);
-    });
+  try {
+    const sel = getSelectedList();
+    if (!sel.length) return;
+    if (permPromise) await permPromise;
+    const d = new Date().toISOString().split('T')[0];
+    if (fmt === 'TXT') downloadBlob(await formatTxtWithContext(sel), 'saved_tabs_dossier_' + d + '.txt', 'text/plain;charset=utf-8');
+    else downloadBlob(await formatMdWithContext(sel), 'saved_notes_dossier_' + d + '.md', 'text/markdown;charset=utf-8');
+    if (closeAfter) {
+      const itemsToClose = [...sel], srcLabel = getSourceLabel(state.source);
+      openConfirmBar('File saved? Close ' + itemsToClose.length + ' items now? (' + srcLabel + ')', async () => {
+        await removeBrowserItems(itemsToClose);
+        await loadSource(state.source);
+      });
+    }
+  } finally {
+    state.exportInFlight = false;
   }
 }
 
@@ -741,7 +763,7 @@ function bindEvents() {
   for (const [id, src] of srcMap) document.getElementById(id).addEventListener('click', () => { for (const [oid] of srcMap) document.getElementById(oid).classList.toggle('active-pill', oid === id); loadSource(src); saveSessionState(); });
   document.getElementById('search-box').addEventListener('input', e => { cancelConfirmBar(); state.searchQuery = e.target.value; saveSessionState(); renderCollection(); });
   document.getElementById('chk-select-all').addEventListener('change', e => { cancelConfirmBar(); for (const item of getVisibleItems()) { if (e.target.checked) state.selectedIds.add(item.id); else state.selectedIds.delete(item.id); } renderCollection(); });
-  const syncExportClick = (fmt, closeAfter) => { const sel = getSelectedList().filter(it => it.type === 'TAB' && shouldIncludeSummaryInDoc(it)); const p = requestOriginsSync(sel); exportAndMaybeClose(fmt, closeAfter, p); };
+  const syncExportClick = (fmt, closeAfter) => { if (state.exportInFlight) return; state.exportInFlight = true; const sel = getSelectedList().filter(it => it.type === 'TAB' && shouldIncludeSummaryInDoc(it)); const p = requestOriginsSync(sel); exportAndMaybeClose(fmt, closeAfter, p); };
   document.getElementById('btn-save-close').addEventListener('click', () => syncExportClick('TXT', true));
   document.getElementById('btn-save-txt').addEventListener('click', () => syncExportClick('TXT', false));
   document.getElementById('btn-save-md').addEventListener('click', () => syncExportClick('MD', false));
@@ -788,7 +810,7 @@ function bindEvents() {
   });
   document.getElementById('btn-page-useful').addEventListener('click', () => { if (!state.activeItem) return; cancelConfirmBar(); const u = normalizeUrl(state.activeItem.url); if (state.settings.page_overrides[u]?.status === 'informative') delete state.settings.page_overrides[u]; else state.settings.page_overrides[u] = { status: 'informative' }; saveSettings(); openNeonSideline(state.activeItem); renderCollection(); });
   document.getElementById('btn-page-skip').addEventListener('click', () => { if (!state.activeItem) return; cancelConfirmBar(); const u = normalizeUrl(state.activeItem.url); if (state.settings.page_overrides[u]?.status === 'skip') delete state.settings.page_overrides[u]; else state.settings.page_overrides[u] = { status: 'skip' }; saveSettings(); openNeonSideline(state.activeItem); renderCollection(); });
-  document.getElementById('btn-include-in-doc').addEventListener('click', async () => { if (!state.activeItem) return; const p = state.activeItem.type === 'TAB' ? requestOriginsSync([state.activeItem]) : Promise.resolve(false); state.settings.page_doc_includes = togglePageDocInclude(state.settings.page_doc_includes, state.activeItem.url, shouldIncludeSummaryInDoc(state.activeItem), 1000); saveSettings(); renderCollection(); await p; openNeonSideline(state.activeItem); });
+  document.getElementById('btn-include-in-doc').addEventListener('click', async () => { if (!state.activeItem) return; const targetItem = state.activeItem; const p = targetItem.type === 'TAB' ? requestOriginsSync([targetItem]) : Promise.resolve(false); const clickTok = sidelineGuard.next(state.activePage + ':' + state.source + ':' + targetItem.id); state.settings.page_doc_includes = togglePageDocInclude(state.settings.page_doc_includes, targetItem.url, shouldIncludeSummaryInDoc(targetItem), 1000); saveSettings(); renderCollection(); await p; if (!sidelineGuard.isCurrent(clickTok, state.activePage + ':' + state.source + ':' + (state.activeItem && state.activeItem.id))) return; openNeonSideline(targetItem, clickTok); });
   document.getElementById('btn-cal-ics').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); downloadBlob(buildICS([{ uid: 'item-' + Date.now() + '@harvester', start, end, summary: 'Read: ' + state.activeItem.title, description: 'Source: ' + state.activeItem.url, url: state.activeItem.url }]), 'reminder-' + getHostname(state.activeItem.url) + '.ics', 'text/calendar;charset=utf-8'); });
   document.getElementById('btn-cal-google').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); window.open(buildGoogleCalUrl({ title: state.activeItem.title, url: state.activeItem.url, start, end }), '_blank', 'noopener'); });
   document.getElementById('btn-cal-outlook').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); window.open(buildOutlookCalUrl({ title: state.activeItem.title, url: state.activeItem.url, start, end }), '_blank', 'noopener'); });
