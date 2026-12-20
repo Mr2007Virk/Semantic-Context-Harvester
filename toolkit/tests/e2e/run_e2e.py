@@ -50,6 +50,15 @@ HARNESS_INIT_SCRIPT = """
         window.__harness.events.push({ type: 'bookmarks.remove', id, ts: Date.now() });
       };
     }
+    if (chrome.permissions && typeof chrome.permissions.contains === 'function') {
+      const _permReq = async (permObj) => {
+        const held = await chrome.permissions.contains(permObj);
+        window.__harness.events.push({ type: 'permissions.request', permObj, granted: Boolean(held), ts: Date.now() });
+        return Boolean(held);
+      };
+      try { chrome.permissions.request = _permReq; }
+      catch (_) { Object.defineProperty(chrome.permissions, 'request', { value: _permReq, configurable: true, writable: true }); }
+    }
     if (chrome.readingList && typeof chrome.readingList.removeEntry === 'function') {
       chrome.readingList.removeEntry = async (opts) => {
         window.__harness.removedReadingUrls.push(opts && opts.url);
@@ -553,18 +562,30 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                         if not await pop.evaluate("() => typeof scrapeTab === 'function'"):
                             raise MissingTargetError("Missing global function scrapeTab")
                         rd = await pop.evaluate("""async () => {
-                          const tabs = await chrome.tabs.query({ currentWindow: true });
+                          const hasPerm = await chrome.permissions.contains({ origins: ['http://127.0.0.1/*'] });
+                          const tabs = await chrome.tabs.query({});
                           const t = tabs.find(x => x.url && x.url.startsWith('http://127.0.0.1') && !x.active);
                           if (!t) return { missing: true };
-                          return { scraped: await scrapeTab(t.id) };
+                          const sc = await scrapeTab(t.id);
+                          await loadSource('TABS');
+                          const it = state.items.find(i => i.rawId === t.id);
+                          await openNeonSideline(it);
+                          const sideTitle = document.getElementById('side-title').textContent;
+                          const sideUrl = document.getElementById('side-url').textContent;
+                          const sideSummary = document.getElementById('side-summary').textContent;
+                          const txtOut = await formatTxtWithContext([it]);
+                          return { hasPerm, sc, titleKept: sideTitle === it.title, urlKept: sideUrl === it.url, sideSummary, txtOut };
                         }""")
                         if rd.get("missing"):
                             raise MissingTargetError("No non-active 127.0.0.1 tab found")
-                        sc = rd.get("scraped")
-                        if sc and sc.get("paragraphs"):
-                            record("T6-denied", "scrapeTab for non-active tab (denied build)", "denied", "PASS", f"Scraped {len(sc['paragraphs'])} paragraphs")
+                        sc = rd.get("sc") or {}
+                        no_fab = sc.get("scraped") is False and sc.get("denied") is True and not sc.get("paragraphs")
+                        ui_ok = rd["titleKept"] and rd["urlKept"] and "Not scraped:" in rd["sideSummary"]
+                        exp_ok = "[Not scraped:" in rd["txtOut"]
+                        if not rd["hasPerm"] and no_fab and ui_ok and exp_ok:
+                            record("T6-denied", "scrapeTab for non-active tab (denied build)", "denied", "PASS", f"Denied cleanly without fabrication; UI & export noted reason ({sc.get('reason')})")
                         else:
-                            record("T6-denied", "scrapeTab for non-active tab (denied build)", "denied", "FAIL", f"scrapeTab returned {sc} without host_permissions")
+                            record("T6-denied", "scrapeTab for non-active tab (denied build)", "denied", "FAIL", f"hasPerm={rd['hasPerm']}, sc={sc}, ui_ok={ui_ok}, exp_ok={exp_ok}")
                     except Exception as exc:
                         record("T6-denied", "scrapeTab for non-active tab (denied build)", "denied", "ERROR", str(exc))
 
@@ -768,6 +789,7 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                                     'sch_studio_registry_v4',
                                     'sch_studio_registry_v4_backup_pre_v2'
                                   ]);
+                                  if (chrome.storage && chrome.storage.session) await chrome.storage.session.clear();
                                   await chrome.storage.local.set({ sch_studio_registry_v4: seeded });
                                 }""",
                                 seeded_orig

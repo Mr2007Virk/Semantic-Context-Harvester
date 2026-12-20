@@ -213,6 +213,34 @@ function parseSavedContent(text) {
   return out;
 }
 
+function toOriginPattern(url) {
+  try {
+    const u = new URL(String(url ?? '').trim());
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) return '';
+    return u.protocol + '//' + u.hostname + '/*';
+  } catch (_) { return ''; }
+}
+
+function collectNeededOrigins(items, heldOrigins) {
+  const held = new Set(heldOrigins || []), seen = new Set(), out = [];
+  for (const it of (items || [])) {
+    if (!it || it.active === true) continue;
+    const pat = toOriginPattern(typeof it === 'string' ? it : it.url);
+    if (!pat || held.has(pat) || seen.has(pat)) continue;
+    seen.add(pat); out.push(pat);
+  }
+  return out;
+}
+
+function createRequestGuard() {
+  let seq = 0;
+  return {
+    next(ctxKey) { seq += 1; return { id: seq, ctxKey: String(ctxKey ?? '') }; },
+    isCurrent(tok, activeCtxKey) { return Boolean(tok && tok.id === seq && tok.ctxKey === String(activeCtxKey ?? '')); },
+    invalidate() { seq += 1; }
+  };
+}
+
   return {
     getHostname,
     normalizeUrl,
@@ -226,6 +254,9 @@ function parseSavedContent(text) {
     formatMd,
     mdEscapeTitle,
     mdEncodeUrl,
-    parseSavedContent
+    parseSavedContent,
+    toOriginPattern,
+    collectNeededOrigins,
+    createRequestGuard
   };
 });
