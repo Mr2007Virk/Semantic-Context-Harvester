@@ -103,19 +103,27 @@ async function loadSettings() {
   const mig = migrateSettings(mergedOld);
   if (mig.changed || mergedOld.schema_version !== 2) {
     const snapshot = JSON.parse(JSON.stringify(mergedOld));
-    try {
-      if (!localHasBackup && typeof localStorage !== 'undefined') {
+    if (!localHasBackup && typeof localStorage !== 'undefined') {
+      try {
         localStorage.setItem(BACKUP_KEY, JSON.stringify(snapshot));
+      } catch (e) {
+        console.warn('[sch] loadSettings:backup-local', e);
+        state.settings = Object.assign({}, state.settings, snapshot);
+        if (!('schema_version' in snapshot)) delete state.settings.schema_version;
+        applyTopUI();
+        return state.settings;
       }
-      if (!chromeHasBackup && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+    }
+    if (!chromeHasBackup && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      try {
         await chrome.storage.local.set({ [BACKUP_KEY]: snapshot });
+      } catch (e) {
+        console.warn('[sch] loadSettings:backup-chrome', e);
+        state.settings = Object.assign({}, state.settings, snapshot);
+        if (!('schema_version' in snapshot)) delete state.settings.schema_version;
+        applyTopUI();
+        return state.settings;
       }
-    } catch (e) {
-      console.warn('[sch] loadSettings:backup-abort', e);
-      state.settings = Object.assign({}, state.settings, snapshot);
-      if (!('schema_version' in snapshot)) delete state.settings.schema_version;
-      applyTopUI();
-      return state.settings;
     }
     state.settings = Object.assign({}, state.settings, mig.settings);
     await saveSettings();
