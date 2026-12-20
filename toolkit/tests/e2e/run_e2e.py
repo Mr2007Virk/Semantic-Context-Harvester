@@ -9,6 +9,7 @@ import html
 import http.server
 import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
@@ -67,9 +68,17 @@ def snapshot_hashes(root: Path) -> dict:
     }
 
 
-def detect_git_commit(ext_dir: Path) -> str:
-    res = subprocess.run(["git", "-C", str(ext_dir), "rev-parse", "HEAD"], capture_output=True, text=True)
-    return res.stdout.strip() if res.returncode == 0 else "unknown"
+def compute_ext_tree_sha256(snap: dict) -> str:
+    lines = [f"{rel}:{snap[rel]}" for rel in sorted(snap.keys())]
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def inspect_git_state(ext_dir: Path):
+    head_res = subprocess.run(["git", "-C", str(ext_dir), "rev-parse", "HEAD"], capture_output=True, text=True)
+    git_head = head_res.stdout.strip() if head_res.returncode == 0 else "unknown"
+    st_res = subprocess.run(["git", "-C", str(ext_dir), "status", "--porcelain"], capture_output=True, text=True)
+    dirty = bool(st_res.stdout.strip()) if st_res.returncode == 0 else True
+    return git_head, dirty
 
 
 def make_key_and_id(keys_dir: Path, prefix: str):
@@ -247,6 +256,11 @@ async def req_state_set(page, field: str):
         raise MissingTargetError(f"Missing or non-Set state.{field}")
 
 
+async def set_studio_file(file_input, file_path: Path):
+    await file_input.set_input_files([])
+    await file_input.set_input_files(str(file_path))
+
+
 async def launch_session(pw, ext_dir: Path, ext_id: str, tab_urls: list, xvfb: XvfbRunner, tmp_root: Path):
     last_err = None
     for idx, use_new_headless in enumerate((True, False)):
@@ -377,41 +391,55 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                 ctx, pop, tel, mode_d = await launch_session(p, denied_dir, denied_id, fx["five_tabs"], xvfb, tmp_root)
                 modes_used["denied"] = mode_d
                 try:
-                    # T1
+                    # T1: Clean .TXT download + content check (3 TITLE: blocks & 3 fixture URLs)
+                    three_urls = (f"{fx['base']}/Page", fx["sd_url"], fx["site_c_1"])
                     try:
                         await (await req_el(pop, "#btn-page-studio")).click()
                         await pop.wait_for_timeout(150)
                         finp = await req_el(pop, "#page-studio input[type='file']")
                         b_txt = await req_el(pop, "#btn-dl-clean-txt")
                         eb, db = len(tel["page_errors"]), len(tel["downloads"])
-                        await finp.set_input_files(str(txt_3))
+                        await set_studio_file(finp, txt_3)
                         await pop.wait_for_timeout(250)
                         if await pop.locator("#btn-confirm-dedup").count() > 0:
                             if not await pop.locator("#btn-confirm-dedup").first.is_disabled():
                                 await pop.locator("#btn-confirm-dedup").first.click()
                         await b_txt.click()
-                        await pop.wait_for_timeout(400)
+                        await pop.wait_for_timeout(450)
                         ne, nd = tel["page_errors"][eb:], tel["downloads"][db:]
-                        if nd and not ne:
-                            record("T1", "File Studio clean .TXT download succeeds without pageerror", "denied", "PASS", f"Downloaded {nd[-1].suggested_filename}")
+                        if not nd or ne:
+                            record("T1", "File Studio clean .TXT download & content check", "denied", "FAIL", f"downloads={len(nd)}, pageerrors={ne or 'none'}")
                         else:
-                            record("T1", "File Studio clean .TXT download succeeds without pageerror", "denied", "FAIL", f"downloads={len(nd)}, pageerrors={ne or 'none'}")
+                            dlp = await nd[-1].path()
+                            body = Path(dlp).read_text(encoding="utf-8") if dlp and Path(dlp).exists() else ""
+                            title_blocks = len(re.findall(r"(?m)^\d+\.\s*TITLE:\s+", body))
+                            urls_ok = all(u in body for u in three_urls)
+                            if title_blocks == 3 and urls_ok:
+                                record("T1", "File Studio clean .TXT download & content check", "denied", "PASS", f"Downloaded {nd[-1].suggested_filename} (3 TITLE: blocks & 3 URLs verified)")
+                            else:
+                                record("T1", "File Studio clean .TXT download & content check", "denied", "FAIL", f"Content mismatch: title_blocks={title_blocks}, urls_ok={urls_ok}")
                     except Exception as exc:
-                        record("T1", "File Studio clean .TXT download succeeds without pageerror", "denied", "ERROR", str(exc))
+                        record("T1", "File Studio clean .TXT download & content check", "denied", "ERROR", str(exc))
 
-                    # T2
+                    # T2: Clean .MD download + content check (3 ](url) links)
                     try:
                         b_md = await req_el(pop, "#btn-dl-clean-md")
                         eb, db = len(tel["page_errors"]), len(tel["downloads"])
                         await b_md.click()
-                        await pop.wait_for_timeout(400)
+                        await pop.wait_for_timeout(450)
                         ne, nd = tel["page_errors"][eb:], tel["downloads"][db:]
-                        if nd and not ne:
-                            record("T2", "File Studio clean .MD download succeeds without pageerror", "denied", "PASS", f"Downloaded {nd[-1].suggested_filename}")
+                        if not nd or ne:
+                            record("T2", "File Studio clean .MD download & content check", "denied", "FAIL", f"downloads={len(nd)}, pageerrors={ne or 'none'}")
                         else:
-                            record("T2", "File Studio clean .MD download succeeds without pageerror", "denied", "FAIL", f"downloads={len(nd)}, pageerrors={ne or 'none'}")
+                            dlp = await nd[-1].path()
+                            body = Path(dlp).read_text(encoding="utf-8") if dlp and Path(dlp).exists() else ""
+                            links_ok = all(f"]({u})" in body for u in three_urls)
+                            if links_ok:
+                                record("T2", "File Studio clean .MD download & content check", "denied", "PASS", f"Downloaded {nd[-1].suggested_filename} (3 ](url) links verified)")
+                            else:
+                                record("T2", "File Studio clean .MD download & content check", "denied", "FAIL", "Markdown export missing expected ](url) links")
                     except Exception as exc:
-                        record("T2", "File Studio clean .MD download succeeds without pageerror", "denied", "ERROR", str(exc))
+                        record("T2", "File Studio clean .MD download & content check", "denied", "ERROR", str(exc))
 
                     # T3
                     try:
@@ -433,7 +461,7 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                     try:
                         await (await req_el(pop, "#btn-page-studio")).click()
                         finp = await req_el(pop, "#page-studio input[type='file']")
-                        await finp.set_input_files(str(md_legacy))
+                        await set_studio_file(finp, md_legacy)
                         await pop.wait_for_timeout(250)
                         await req_state_array(pop, "uploadedRawEntries")
                         got = await pop.evaluate("() => state.uploadedRawEntries.length ? state.uploadedRawEntries[0].title : null")
@@ -478,7 +506,7 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                             shutil.copy2(dlp, rt_md)
                             await (await req_el(pop, "#btn-page-studio")).click()
                             finp = await req_el(pop, "#page-studio input[type='file']")
-                            await finp.set_input_files(str(rt_md))
+                            await set_studio_file(finp, rt_md)
                             await pop.wait_for_timeout(250)
                             await req_state_array(pop, "uploadedRawEntries")
                             rt_got = await pop.evaluate("() => state.uploadedRawEntries.length ? state.uploadedRawEntries[0].title : null")
@@ -582,7 +610,7 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                     except Exception as exc:
                         record("T7", "Remove after #search-box filter acts ONLY on visible selected tabs", "denied", "ERROR", str(exc))
 
-                    # T8 (5 sub-steps)
+                    # T8 (Strict inline #confirm-bar; native dialog -> FAIL "native confirm not allowed")
                     try:
                         await (await req_el(pop, "#btn-page-collection")).click()
                         sbox = await req_el(pop, "#search-box")
@@ -618,71 +646,71 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                         await brem.click()
                         await pop.wait_for_timeout(250)
 
-                        has_bar = (await pop.locator("#confirm-bar").count()) > 0
-                        bar_vis = await pop.locator("#confirm-bar").first.is_visible() if has_bar else False
                         dlgs_1 = tel["dialogs"][d_idx:]
-                        rem_1 = await pop.evaluate("() => window.__harness.removedBookmarkIds.slice()")
-
-                        if (not bar_vis and len(dlgs_1) == 0) or len(rem_1) > 0:
-                            record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", f"Sub-step 2 failed: confirm_bar_visible={bar_vis}, dialogs={len(dlgs_1)}, removals_so_far={rem_1}")
+                        if len(dlgs_1) > 0:
+                            record("T8", "Bookmark Remove enforces inline #confirm-bar (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", "native confirm not allowed")
                         else:
-                            bar_ok, bar_err = True, ""
-                            if bar_vis:
-                                btxt = (await pop.locator("#confirm-bar").first.inner_text()).strip()
-                                if "1" not in btxt or "bookmark" not in btxt.lower():
-                                    bar_ok = False
-                                    bar_err = f"Sub-step 2 failed: #confirm-bar text {btxt!r} missing count '1' or 'Bookmarks'"
-                            if not bar_ok:
-                                record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", bar_err)
+                            has_bar = (await pop.locator("#confirm-bar").count()) > 0
+                            bar_vis = await pop.locator("#confirm-bar").first.is_visible() if has_bar else False
+                            rem_1 = await pop.evaluate("() => window.__harness.removedBookmarkIds.slice()")
+
+                            if not bar_vis or len(rem_1) > 0:
+                                record("T8", "Bookmark Remove enforces inline #confirm-bar (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", f"Sub-step 2 failed: confirm_bar_visible={bar_vis}, removals_so_far={rem_1}")
                             else:
-                                if bar_vis:
+                                btxt = (await pop.locator("#confirm-bar").first.inner_text()).strip()
+                                if not re.search(r"\b1\b", btxt) or "Bookmarks" not in btxt:
+                                    record("T8", "Bookmark Remove enforces inline #confirm-bar (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", f"Sub-step 2 failed: #confirm-bar text {btxt!r} missing r'\\b1\\b' or 'Bookmarks'")
+                                else:
                                     await (await req_el(pop, "#btn-confirm-no")).click()
                                     await pop.wait_for_timeout(200)
-                                rem_2 = await pop.evaluate("() => window.__harness.removedBookmarkIds.slice()")
-                                still_listed = (await pop.locator(f"#collection-list [data-id='{bm_item_id}']").count()) > 0
-                                bar_vis_after_no = (await pop.locator("#confirm-bar").first.is_visible()) if has_bar else False
-                                if len(rem_2) != 0 or not still_listed or bar_vis_after_no:
-                                    record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", f"Sub-step 3 failed: removals={rem_2}, row_listed={still_listed}, bar_visible={bar_vis_after_no}")
-                                else:
-                                    bm_row2 = await req_row_by_item_id(pop, bm_item_id)
-                                    chk2 = bm_row2.locator("input[type='checkbox']")
-                                    if not await chk2.is_checked():
-                                        await chk2.check()
-                                    tel["dialog_policy"] = "accept"
-                                    d_idx2 = len(tel["dialogs"])
-                                    await brem.click()
-                                    await pop.wait_for_timeout(200)
-
-                                    confirm_ts = None
-                                    if has_bar and await pop.locator("#confirm-bar").first.is_visible():
-                                        byes = await req_el(pop, "#btn-confirm-yes")
-                                        confirm_ts = await pop.evaluate("() => Date.now()")
-                                        await pop.wait_for_timeout(20)
-                                        await byes.click()
-                                    elif len(tel["dialogs"]) > d_idx2:
-                                        confirm_ts = tel["dialogs"][d_idx2]["ts"]
-
-                                    await pop.wait_for_timeout(250)
-                                    rem_3 = await pop.evaluate("() => window.__harness.removedBookmarkIds.map(String)")
-                                    if rem_3 != [bm_id]:
-                                        record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", f"Sub-step 4 failed: expected [{bm_id!r}], got {rem_3}")
+                                    if len(tel["dialogs"]) > d_idx:
+                                        record("T8", "Bookmark Remove enforces inline #confirm-bar (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", "native confirm not allowed")
                                     else:
-                                        remove_ts = await pop.evaluate("""() => {
-                                          const ev = window.__harness.events.find(e => e.type === 'bookmarks.remove');
-                                          return ev ? ev.ts : null;
-                                        }""")
-                                        if confirm_ts is not None and remove_ts is not None and confirm_ts < remove_ts:
-                                            record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "PASS", f"All 5 sub-steps passed (id={bm_id}, confirm_ts={confirm_ts} < remove_ts={remove_ts})")
+                                        rem_2 = await pop.evaluate("() => window.__harness.removedBookmarkIds.slice()")
+                                        still_listed = (await pop.locator(f"#collection-list [data-id='{bm_item_id}']").count()) > 0
+                                        bar_vis_after_no = await pop.locator("#confirm-bar").first.is_visible()
+                                        if len(rem_2) != 0 or not still_listed or bar_vis_after_no:
+                                            record("T8", "Bookmark Remove enforces inline #confirm-bar (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", f"Sub-step 3 failed: removals={rem_2}, row_listed={still_listed}, bar_visible={bar_vis_after_no}")
                                         else:
-                                            record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", f"Sub-step 5 failed: confirm_ts={confirm_ts} not < remove_ts={remove_ts}")
+                                            bm_row2 = await req_row_by_item_id(pop, bm_item_id)
+                                            chk2 = bm_row2.locator("input[type='checkbox']")
+                                            if not await chk2.is_checked():
+                                                await chk2.check()
+                                            d_idx2 = len(tel["dialogs"])
+                                            await brem.click()
+                                            await pop.wait_for_timeout(200)
+
+                                            if len(tel["dialogs"]) > d_idx2:
+                                                record("T8", "Bookmark Remove enforces inline #confirm-bar (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", "native confirm not allowed")
+                                            elif not await pop.locator("#confirm-bar").first.is_visible():
+                                                record("T8", "Bookmark Remove enforces inline #confirm-bar (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", "Sub-step 4 failed: #confirm-bar did not re-open")
+                                            else:
+                                                byes = await req_el(pop, "#btn-confirm-yes")
+                                                confirm_ts = await pop.evaluate("() => Date.now()")
+                                                await pop.wait_for_timeout(20)
+                                                await byes.click()
+                                                await pop.wait_for_timeout(250)
+
+                                                rem_3 = await pop.evaluate("() => window.__harness.removedBookmarkIds.map(String)")
+                                                if rem_3 != [bm_id]:
+                                                    record("T8", "Bookmark Remove enforces inline #confirm-bar (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", f"Sub-step 4 failed: expected [{bm_id!r}], got {rem_3}")
+                                                else:
+                                                    remove_ts = await pop.evaluate("""() => {
+                                                      const ev = window.__harness.events.find(e => e.type === 'bookmarks.remove');
+                                                      return ev ? ev.ts : null;
+                                                    }""")
+                                                    if confirm_ts is not None and remove_ts is not None and confirm_ts < remove_ts:
+                                                        record("T8", "Bookmark Remove enforces inline #confirm-bar (No=noop, Yes=delete, ts ordered)", "denied", "PASS", f"All 5 sub-steps passed (id={bm_id}, confirm_ts={confirm_ts} < remove_ts={remove_ts})")
+                                                    else:
+                                                        record("T8", "Bookmark Remove enforces inline #confirm-bar (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", f"Sub-step 5 failed: confirm_ts={confirm_ts} not < remove_ts={remove_ts}")
                     except Exception as exc:
-                        record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "ERROR", str(exc))
+                        record("T8", "Bookmark Remove enforces inline #confirm-bar (No=noop, Yes=delete, ts ordered)", "denied", "ERROR", str(exc))
 
                     # T9
                     try:
                         await (await req_el(pop, "#btn-page-studio")).click()
                         finp = await req_el(pop, "#page-studio input[type='file']")
-                        await finp.set_input_files(str(txt_site_c))
+                        await set_studio_file(finp, txt_site_c)
                         await pop.wait_for_timeout(250)
                         await req_state_array(pop, "uploadedRawEntries")
                         await req_state_array(pop, "deduplicatedEntries")
@@ -693,6 +721,35 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                             record("T9", "Site (c) shared 24-title / 32-URL suffix pair keeps 2 unique in state.deduplicatedEntries", "denied", "FAIL", f"Uploaded {cnts['raw']} distinct URLs, state.deduplicatedEntries.length={cnts['dedup']}")
                     except Exception as exc:
                         record("T9", "Site (c) shared 24-title / 32-URL suffix pair keeps 2 unique in state.deduplicatedEntries", "denied", "ERROR", str(exc))
+
+                    # T9b (clean .TXT export of site_c.txt preserves BOTH distinct site (c) URLs)
+                    if "T9b" in expected_map:
+                        try:
+                            await (await req_el(pop, "#btn-page-studio")).click()
+                            finp = await req_el(pop, "#page-studio input[type='file']")
+                            b_txt = await req_el(pop, "#btn-dl-clean-txt")
+                            eb, db = len(tel["page_errors"]), len(tel["downloads"])
+                            await set_studio_file(finp, txt_site_c)
+                            await pop.wait_for_timeout(250)
+                            if await pop.locator("#btn-confirm-dedup").count() > 0:
+                                if not await pop.locator("#btn-confirm-dedup").first.is_disabled():
+                                    await pop.locator("#btn-confirm-dedup").first.click()
+                            await b_txt.click()
+                            await pop.wait_for_timeout(450)
+                            ne, nd = tel["page_errors"][eb:], tel["downloads"][db:]
+                            if not nd or ne:
+                                record("T9b", "Clean .TXT export of site (c) pair contains both distinct URLs", "denied", "FAIL", f"downloads={len(nd)}, pageerrors={ne or 'none'}")
+                            else:
+                                dlp = await nd[-1].path()
+                                body = Path(dlp).read_text(encoding="utf-8") if dlp and Path(dlp).exists() else ""
+                                has_1 = fx["site_c_1"] in body
+                                has_2 = fx["site_c_2"] in body
+                                if has_1 and has_2:
+                                    record("T9b", "Clean .TXT export of site (c) pair contains both distinct URLs", "denied", "PASS", "Both site (c) URLs present in clean .TXT export")
+                                else:
+                                    record("T9b", "Clean .TXT export of site (c) pair contains both distinct URLs", "denied", "FAIL", f"Clean .TXT export missing distinct URL (site_c_1={has_1}, site_c_2={has_2})")
+                        except Exception as exc:
+                            record("T9b", "Clean .TXT export of site (c) pair contains both distinct URLs", "denied", "ERROR", str(exc))
 
                     console_errors.extend(f"[denied:console] {m}" for m in tel["console_errors"])
                     console_errors.extend(f"[denied:pageerror] {m}" for m in tel["page_errors"])
@@ -727,7 +784,7 @@ async def run_suite(ext_dir: Path, expected_map: dict):
                 finally:
                     await ctx_g.close()
 
-            order = {"T1": 1, "T2": 2, "T3": 3, "T4": 4, "T4b": 5, "T5": 6, "T6-denied": 7, "T6-granted": 8, "T7": 9, "T8": 10, "T9": 11}
+            order = {"T1": 1, "T2": 2, "T3": 3, "T4": 4, "T4b": 5, "T5": 6, "T6-denied": 7, "T6-granted": 8, "T7": 9, "T8": 10, "T9": 11, "T9b": 12}
             results.sort(key=lambda r: order.get(r["id"], 99))
             return {
                 "chromium_version": chromium_version,
@@ -768,7 +825,8 @@ def main():
 
     exp_map = all_exp[args.step]
     before = snapshot_hashes(ext_dir)
-    commit = detect_git_commit(ext_dir)
+    ext_tree_sha256 = compute_ext_tree_sha256(before)
+    git_head, dirty = inspect_git_state(ext_dir)
 
     data = asyncio.run(run_suite(ext_dir, exp_map))
 
@@ -792,7 +850,9 @@ def main():
 
     report = {
         "step": args.step,
-        "commit": commit,
+        "git_head": git_head,
+        "dirty": dirty,
+        "ext_tree_sha256": ext_tree_sha256,
         "chromium_version": data["chromium_version"],
         "mode_used": data["mode_used"],
         "builds": data["builds"],
@@ -811,11 +871,15 @@ def main():
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    if mismatches:
+    has_errors = counts["ERROR"] > 0
+    if mismatches or has_errors:
         for m in mismatches:
             print(m)
+        if has_errors:
+            for t in data["tests"]:
+                if t["status"] == "ERROR":
+                    print(f"ERROR [{args.step}] {t['id']}: {t['detail']}")
         sys.exit(1)
-
 
 if __name__ == "__main__":
     main()
