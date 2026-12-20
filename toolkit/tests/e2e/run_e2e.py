@@ -989,8 +989,10 @@ def main():
 
     data = asyncio.run(run_suite(ext_dir, exp_map))
 
-    if snapshot_hashes(ext_dir) != before:
-        print("ERROR: --ext-dir files were mutated during E2E run!", file=sys.stderr)
+    prod_mf = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest_clean = (snapshot_hashes(ext_dir) == before) and ("key" not in prod_mf) and ("host_permissions" not in prod_mf)
+    if not manifest_clean:
+        print("ERROR: --ext-dir or manifest.json mutated during E2E run!", file=sys.stderr)
         sys.exit(3)
 
     actual_map = {t["id"]: t["status"] for t in data["tests"]}
@@ -1011,6 +1013,7 @@ def main():
         "step": args.step,
         "git_head": git_head,
         "dirty": dirty,
+        "manifest_clean": manifest_clean,
         "ext_tree_sha256": ext_tree_sha256,
         "chromium_version": data["chromium_version"],
         "mode_used": data["mode_used"],
