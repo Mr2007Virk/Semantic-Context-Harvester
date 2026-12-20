@@ -1,0 +1,821 @@
+#!/usr/bin/env python3
+"""Chromium MV3 E2E test harness for Semantic Context Harvester."""
+
+import argparse
+import asyncio
+import base64
+import hashlib
+import html
+import http.server
+import json
+import os
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import async_playwright
+
+
+class MissingTargetError(RuntimeError):
+    """Raised when a required DOM element ID or state field is missing."""
+
+
+HARNESS_INIT_SCRIPT = """
+(() => {
+  window.__harness = {
+    removedTabIds: [],
+    removedBookmarkIds: [],
+    removedReadingUrls: [],
+    events: []
+  };
+  if (typeof chrome !== 'undefined') {
+    if (chrome.tabs && typeof chrome.tabs.remove === 'function') {
+      chrome.tabs.remove = async (tabIds) => {
+        const arr = Array.isArray(tabIds) ? tabIds : [tabIds];
+        window.__harness.removedTabIds.push(...arr);
+        window.__harness.events.push({ type: 'tabs.remove', ids: arr, ts: Date.now() });
+      };
+    }
+    if (chrome.bookmarks && typeof chrome.bookmarks.remove === 'function') {
+      chrome.bookmarks.remove = async (id) => {
+        window.__harness.removedBookmarkIds.push(id);
+        window.__harness.events.push({ type: 'bookmarks.remove', id, ts: Date.now() });
+      };
+    }
+    if (chrome.readingList && typeof chrome.readingList.removeEntry === 'function') {
+      chrome.readingList.removeEntry = async (opts) => {
+        window.__harness.removedReadingUrls.push(opts && opts.url);
+        window.__harness.events.push({ type: 'readingList.removeEntry', opts, ts: Date.now() });
+      };
+    }
+  }
+})();
+"""
+
+
+def snapshot_hashes(root: Path) -> dict:
+    return {
+        p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(root.rglob("*")) if p.is_file()
+    }
+
+
+def detect_git_commit(ext_dir: Path) -> str:
+    res = subprocess.run(["git", "-C", str(ext_dir), "rev-parse", "HEAD"], capture_output=True, text=True)
+    return res.stdout.strip() if res.returncode == 0 else "unknown"
+
+
+def make_key_and_id(keys_dir: Path, prefix: str):
+    pem = keys_dir / f"{prefix}_priv.pem"
+    der = keys_dir / f"{prefix}_pub.der"
+    subprocess.run(["openssl", "genrsa", "-out", str(pem), "2048"], check=True, capture_output=True)
+    subprocess.run(["openssl", "rsa", "-in", str(pem), "-pubout", "-outform", "DER", "-out", str(der)], check=True, capture_output=True)
+    der_bytes = der.read_bytes()
+    key_b64 = base64.b64encode(der_bytes).decode("ascii")
+    ext_id = "".join(chr(ord("a") + int(ch, 16)) for ch in hashlib.sha256(der_bytes).hexdigest()[:32])
+    return key_b64, ext_id
+
+
+def build_test_copies(ext_dir: Path, work_dir: Path):
+    denied_dir, granted_dir, keys_dir = work_dir / "denied", work_dir / "granted", work_dir / "keys"
+    keys_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(ext_dir, denied_dir)
+    shutil.copytree(ext_dir, granted_dir)
+
+    d_key, d_id = make_key_and_id(keys_dir, "denied")
+    g_key, g_id = make_key_and_id(keys_dir, "granted")
+
+    dm = json.loads((denied_dir / "manifest.json").read_text(encoding="utf-8"))
+    dm["key"] = d_key
+    (denied_dir / "manifest.json").write_text(json.dumps(dm, indent=2), encoding="utf-8")
+
+    gm = json.loads((granted_dir / "manifest.json").read_text(encoding="utf-8"))
+    gm["key"] = g_key
+    gm["host_permissions"] = ["http://127.0.0.1/*", "http://localhost/*"]
+    (granted_dir / "manifest.json").write_text(json.dumps(gm, indent=2), encoding="utf-8")
+    return denied_dir, d_id, granted_dir, g_id
+
+
+def make_html(title: str, desc: str, p1: str, p2: str) -> bytes:
+    assert len(p1) > 40 and len(p2) > 40
+    return (
+        f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+        f"<title>{html.escape(title)}</title>"
+        f"<meta name='description' content='{html.escape(desc)}'></head>"
+        f"<body><main><h1>{html.escape(title)}</h1>"
+        f"<p>{html.escape(p1)}</p><p>{html.escape(p2)}</p></main></body></html>"
+    ).encode("utf-8")
+
+
+def start_fixture_server():
+    routes = {
+        "/Page": make_html(
+            "Case Variant Study Guide",
+            "Uppercase path variant exploring case-sensitive routing in documentation.",
+            "Uppercase path /Page contains primary technical reference material for browser extension architecture.",
+            "Preserving URL path case prevents false deduplication collisions across case-sensitive web servers."
+        ),
+        "/page": make_html(
+            "Case Variant Study Guide",
+            "Lowercase path variant exploring case-sensitive routing in documentation.",
+            "Lowercase path /page represents a completely distinct resource from the uppercase /Page endpoint.",
+            "Collapsing path casing merges separate wiki articles and encoded identifiers into a single entry."
+        ),
+        "/spa": make_html(
+            "Client Router Reference",
+            "Single-page application documentation using hash-based section routing.",
+            "Hash fragment routes such as #overview and #details address separate views inside documentation apps.",
+            "Dropping everything after the hash symbol destroys deep links when exporting or deduplicating tabs."
+        ),
+        "/notes/alpha": make_html(
+            "Distributed Systems Note — Consensus",
+            "Analysis of Raft leader election and log replication safety.",
+            "Distributed consensus protocols guarantee linearizable state machine replication across fault-tolerant nodes.",
+            "Leader election timers and quorum intersection rules prevent split-brain commits under network partitions."
+        ),
+        "/notes/beta": make_html(
+            "Distributed Systems Note — Sharding",
+            "Analysis of consistent hashing and range-based partition rebalancing.",
+            "Horizontal sharding distributes storage load across independent nodes while minimizing cross-shard transactions.",
+            "Consistent hashing rings reduce key movement overhead whenever cluster capacity expands or contracts."
+        ),
+        "/self-driving": make_html(
+            "Self-driving cars (2026) [beta]",
+            "Field report on autonomous perception stacks, sensor fusion, and safety validation.",
+            "Autonomous vehicle perception pipelines combine lidar point clouds with multi-camera transformer backbones.",
+            "Closed-loop simulation benchmarks evaluate edge-case planner behavior before public road deployment."
+        ),
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = routes.get(urlparse(self.path).path)
+            if body is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        allow_reuse_address = True
+
+    httpd = Server(("127.0.0.1", 0), Handler)
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    tail32 = "?ref=shared_tail_32_chars_000001"
+    assert len(tail32) == 32
+    fx = {
+        "base": base,
+        "five_tabs": [
+            f"{base}/Page",
+            f"{base}/page",
+            f"{base}/spa#overview",
+            f"{base}/spa#details",
+            f"{base}/self-driving",
+        ],
+        "site_c_1": f"{base}/notes/alpha{tail32}",
+        "site_c_2": f"{base}/notes/beta{tail32}",
+        "sd_title": "Self-driving cars (2026) [beta]",
+        "sd_url": f"{base}/self-driving",
+    }
+    return httpd, fx
+
+
+class XvfbRunner:
+    def __init__(self):
+        self.proc = None
+
+    def ensure(self):
+        if not os.environ.get("DISPLAY") and shutil.which("Xvfb"):
+            self.proc = subprocess.Popen(
+                ["Xvfb", ":99", "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            os.environ["DISPLAY"] = ":99"
+            time.sleep(0.2)
+
+    def stop(self):
+        if self.proc is not None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=3)
+            except Exception:
+                pass
+            self.proc = None
+
+
+async def req_el(page, selector: str):
+    if await page.locator(selector).count() == 0:
+        raise MissingTargetError(f"Missing required element {selector}")
+    return page.locator(selector).first
+
+
+async def req_row_by_item_id(page, item_id: str):
+    el = page.locator(f"#collection-list [data-id='{item_id}']")
+    if await el.count() == 0:
+        raise MissingTargetError(f"Missing required element #collection-list [data-id='{item_id}']")
+    row = el.first.locator(
+        "xpath=ancestor-or-self::*[contains(concat(' ', normalize-space(@class), ' '), ' web-row ')]"
+    )
+    if await row.count() == 0:
+        raise MissingTargetError(f"Missing .web-row container for data-id='{item_id}'")
+    return row.first
+
+
+async def req_state_array(page, field: str):
+    if not await page.evaluate("(f) => typeof state !== 'undefined' && Array.isArray(state[f])", field):
+        raise MissingTargetError(f"Missing or non-array state.{field}")
+
+
+async def req_state_set(page, field: str):
+    if not await page.evaluate("(f) => typeof state !== 'undefined' && (state[f] instanceof Set)", field):
+        raise MissingTargetError(f"Missing or non-Set state.{field}")
+
+
+async def launch_session(pw, ext_dir: Path, ext_id: str, tab_urls: list, xvfb: XvfbRunner, tmp_root: Path):
+    last_err = None
+    for idx, use_new_headless in enumerate((True, False)):
+        profile_dir = tmp_root / f"prof_{ext_id[:8]}_{idx}"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        args = [
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            f"--disable-extensions-except={ext_dir}",
+            f"--load-extension={ext_dir}",
+        ]
+        if use_new_headless:
+            args.insert(0, "--headless=new")
+        else:
+            xvfb.ensure()
+
+        ctx = None
+        try:
+            ctx = await pw.chromium.launch_persistent_context(
+                str(profile_dir), headless=False, args=args, accept_downloads=True
+            )
+            await ctx.add_init_script(HARNESS_INIT_SCRIPT)
+
+            first = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await first.goto(tab_urls[0], wait_until="domcontentloaded")
+            opened = [first]
+            for u in tab_urls[1:]:
+                p = await ctx.new_page()
+                await p.goto(u, wait_until="domcontentloaded")
+                opened.append(p)
+            for pg in list(ctx.pages):
+                if pg not in opened and pg.url.startswith("about:blank"):
+                    await pg.close()
+
+            pop = await ctx.new_page()
+            tel = {
+                "page_errors": [],
+                "console_errors": [],
+                "dialogs": [],
+                "downloads": [],
+                "dialog_policy": "dismiss",
+            }
+            pop.on("pageerror", lambda e: tel["page_errors"].append(str(e)))
+            pop.on("console", lambda m: tel["console_errors"].append(m.text) if m.type == "error" else None)
+
+            async def _on_dialog(dlg):
+                pol = tel["dialog_policy"]
+                tel["dialogs"].append({
+                    "type": dlg.type,
+                    "message": dlg.message,
+                    "action": pol,
+                    "ts": int(time.time() * 1000),
+                })
+                await asyncio.sleep(0.015)
+                if pol == "accept":
+                    await dlg.accept()
+                else:
+                    await dlg.dismiss()
+
+            pop.on("dialog", lambda d: asyncio.create_task(_on_dialog(d)))
+            pop.on("download", lambda dl: tel["downloads"].append(dl))
+
+            await pop.goto(f"chrome-extension://{ext_id}/popup.html", wait_until="domcontentloaded")
+            await pop.wait_for_timeout(350)
+            if not await pop.evaluate("() => Boolean(window.chrome && chrome.tabs && typeof state !== 'undefined')"):
+                raise RuntimeError("Popup loaded without chrome.tabs or global state")
+
+            return ctx, pop, tel, ("headless=new" if use_new_headless else "xvfb-headed")
+        except Exception as exc:
+            last_err = exc
+            if ctx is not None:
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
+            shutil.rmtree(profile_dir, ignore_errors=True)
+    raise RuntimeError(f"Failed to launch Chromium extension {ext_id}: {last_err}")
+
+
+async def run_suite(ext_dir: Path, expected_map: dict):
+    results, console_errors, modes_used = [], [], {}
+
+    def record(tid: str, name: str, build: str, status: str, detail: str):
+        exp = expected_map.get(tid, "UNKNOWN")
+        results.append({
+            "id": tid,
+            "name": name,
+            "build": build,
+            "expected": exp,
+            "status": status,
+            "matched_expected": (status == exp),
+            "detail": " ".join(str(detail).splitlines()).strip()[:260],
+        })
+
+    xvfb = XvfbRunner()
+    httpd, fx = start_fixture_server()
+    try:
+        with tempfile.TemporaryDirectory(prefix="sch_e2e_") as tmp_s:
+            tmp_root = Path(tmp_s)
+            denied_dir, denied_id, granted_dir, granted_id = build_test_copies(ext_dir, tmp_root)
+            up_dir = tmp_root / "uploads"
+            up_dir.mkdir(parents=True, exist_ok=True)
+
+            txt_3 = up_dir / "three.txt"
+            txt_3.write_text(
+                f"1. TITLE: Entry One\n   URL: {fx['base']}/Page\n\n"
+                f"2. TITLE: Entry Two\n   URL: {fx['sd_url']}\n\n"
+                f"3. TITLE: Entry Three\n   URL: {fx['site_c_1']}\n",
+                encoding="utf-8"
+            )
+            md_legacy = up_dir / "legacy.md"
+            md_legacy.write_text(
+                f"# Tab & Reading Studio Export\n\n## 127.0.0.1 (1)\n- **[{fx['sd_title']}]({fx['sd_url']})**\n",
+                encoding="utf-8"
+            )
+            txt_site_c = up_dir / "site_c.txt"
+            txt_site_c.write_text(
+                f"1. TITLE: Distributed Systems Note — Consensus\n   URL: {fx['site_c_1']}\n\n"
+                f"2. TITLE: Distributed Systems Note — Sharding\n   URL: {fx['site_c_2']}\n",
+                encoding="utf-8"
+            )
+
+            async with async_playwright() as p:
+                probe = await p.chromium.launch(headless=True)
+                chromium_version = probe.version
+                await probe.close()
+
+                ctx, pop, tel, mode_d = await launch_session(p, denied_dir, denied_id, fx["five_tabs"], xvfb, tmp_root)
+                modes_used["denied"] = mode_d
+                try:
+                    # T1
+                    try:
+                        await (await req_el(pop, "#btn-page-studio")).click()
+                        await pop.wait_for_timeout(150)
+                        finp = await req_el(pop, "#page-studio input[type='file']")
+                        b_txt = await req_el(pop, "#btn-dl-clean-txt")
+                        eb, db = len(tel["page_errors"]), len(tel["downloads"])
+                        await finp.set_input_files(str(txt_3))
+                        await pop.wait_for_timeout(250)
+                        if await pop.locator("#btn-confirm-dedup").count() > 0:
+                            if not await pop.locator("#btn-confirm-dedup").first.is_disabled():
+                                await pop.locator("#btn-confirm-dedup").first.click()
+                        await b_txt.click()
+                        await pop.wait_for_timeout(400)
+                        ne, nd = tel["page_errors"][eb:], tel["downloads"][db:]
+                        if nd and not ne:
+                            record("T1", "File Studio clean .TXT download succeeds without pageerror", "denied", "PASS", f"Downloaded {nd[-1].suggested_filename}")
+                        else:
+                            record("T1", "File Studio clean .TXT download succeeds without pageerror", "denied", "FAIL", f"downloads={len(nd)}, pageerrors={ne or 'none'}")
+                    except Exception as exc:
+                        record("T1", "File Studio clean .TXT download succeeds without pageerror", "denied", "ERROR", str(exc))
+
+                    # T2
+                    try:
+                        b_md = await req_el(pop, "#btn-dl-clean-md")
+                        eb, db = len(tel["page_errors"]), len(tel["downloads"])
+                        await b_md.click()
+                        await pop.wait_for_timeout(400)
+                        ne, nd = tel["page_errors"][eb:], tel["downloads"][db:]
+                        if nd and not ne:
+                            record("T2", "File Studio clean .MD download succeeds without pageerror", "denied", "PASS", f"Downloaded {nd[-1].suggested_filename}")
+                        else:
+                            record("T2", "File Studio clean .MD download succeeds without pageerror", "denied", "FAIL", f"downloads={len(nd)}, pageerrors={ne or 'none'}")
+                    except Exception as exc:
+                        record("T2", "File Studio clean .MD download succeeds without pageerror", "denied", "ERROR", str(exc))
+
+                    # T3
+                    try:
+                        await (await req_el(pop, "#btn-page-collection")).click()
+                        await req_el(pop, "#collection-list")
+                        await req_state_array(pop, "items")
+                        await pop.evaluate("() => loadSource('TABS')")
+                        await pop.wait_for_timeout(300)
+                        rows = await pop.locator("#collection-list .web-row").count()
+                        raw_n = await pop.evaluate("() => state.items.length")
+                        if rows == 5:
+                            record("T3", "Five distinct server tabs render as five Collection rows", "denied", "PASS", f"Rendered {rows}/5 rows")
+                        else:
+                            record("T3", "Five distinct server tabs render as five Collection rows", "denied", "FAIL", f"Rendered {rows} rows instead of 5 (state.items={raw_n}; collapsed by lossy signature)")
+                    except Exception as exc:
+                        record("T3", "Five distinct server tabs render as five Collection rows", "denied", "ERROR", str(exc))
+
+                    # T4
+                    try:
+                        await (await req_el(pop, "#btn-page-studio")).click()
+                        finp = await req_el(pop, "#page-studio input[type='file']")
+                        await finp.set_input_files(str(md_legacy))
+                        await pop.wait_for_timeout(250)
+                        await req_state_array(pop, "uploadedRawEntries")
+                        got = await pop.evaluate("() => state.uploadedRawEntries.length ? state.uploadedRawEntries[0].title : null")
+                        if got == fx["sd_title"]:
+                            record("T4", "Legacy v4.1.0 .md import preserves hyphens and brackets in title", "denied", "PASS", f"Parsed {got!r}")
+                        else:
+                            record("T4", "Legacy v4.1.0 .md import preserves hyphens and brackets in title", "denied", "FAIL", f"Expected {fx['sd_title']!r}, got {got!r}")
+                    except Exception as exc:
+                        record("T4", "Legacy v4.1.0 .md import preserves hyphens and brackets in title", "denied", "ERROR", str(exc))
+
+                    # T4b
+                    try:
+                        await (await req_el(pop, "#btn-page-collection")).click()
+                        b_save_md = await req_el(pop, "#btn-save-md")
+                        await req_state_array(pop, "items")
+                        await req_state_set(pop, "selectedIds")
+                        await pop.evaluate("() => loadSource('TABS')")
+                        await pop.wait_for_timeout(300)
+                        sd_id = await pop.evaluate(
+                            "(t) => { const x = state.items.find(i => i.title === t); return x ? String(x.id) : null; }",
+                            fx["sd_title"]
+                        )
+                        if not sd_id:
+                            raise MissingTargetError("Self-driving tab missing in state.items")
+                        await pop.evaluate("() => { state.selectedIds.clear(); renderCollection(); }")
+                        await pop.wait_for_timeout(100)
+                        sd_row = await req_row_by_item_id(pop, sd_id)
+                        await sd_row.locator("input[type='checkbox']").check()
+
+                        try:
+                            async with pop.expect_download(timeout=5000) as dl_info:
+                                await b_save_md.click()
+                            dl = await dl_info.value
+                            dlp = await dl.path()
+                        except PlaywrightTimeoutError:
+                            dlp = None
+
+                        if not dlp or not Path(dlp).exists() or Path(dlp).stat().st_size == 0:
+                            record("T4b", "Collection #btn-save-md export -> Studio upload round-trip preserves title", "denied", "FAIL", "Download missing or empty on #btn-save-md")
+                        else:
+                            rt_md = up_dir / "roundtrip.md"
+                            shutil.copy2(dlp, rt_md)
+                            await (await req_el(pop, "#btn-page-studio")).click()
+                            finp = await req_el(pop, "#page-studio input[type='file']")
+                            await finp.set_input_files(str(rt_md))
+                            await pop.wait_for_timeout(250)
+                            await req_state_array(pop, "uploadedRawEntries")
+                            rt_got = await pop.evaluate("() => state.uploadedRawEntries.length ? state.uploadedRawEntries[0].title : null")
+                            if rt_got == fx["sd_title"]:
+                                record("T4b", "Collection #btn-save-md export -> Studio upload round-trip preserves title", "denied", "PASS", f"Round-trip matched {rt_got!r}")
+                            else:
+                                record("T4b", "Collection #btn-save-md export -> Studio upload round-trip preserves title", "denied", "FAIL", f"Expected {fx['sd_title']!r}, got {rt_got!r}")
+                    except Exception as exc:
+                        record("T4b", "Collection #btn-save-md export -> Studio upload round-trip preserves title", "denied", "ERROR", str(exc))
+
+                    # T5
+                    try:
+                        if not await pop.evaluate("() => typeof buildICS === 'function'"):
+                            raise MissingTargetError("Missing global function buildICS")
+                        ic = await pop.evaluate(r"""() => {
+                          const start = new Date('2026-12-20T10:00:00Z');
+                          const end   = new Date('2026-12-20T10:45:00Z');
+                          const out = buildICS([{
+                            summary: 'Study, Session; Plan',
+                            description: 'Alpha, Beta; Gamma\nDelta',
+                            url: 'http://127.0.0.1/Page',
+                            start,
+                            end
+                          }]);
+                          const hasDtend = /^DTEND[:;]/m.test(out);
+                          const hasDuration = /^DURATION[:;]/m.test(out);
+                          const xorTiming = (hasDtend !== hasDuration);
+                          const unfolded = out.replace(/\r?\n[ \t]/g, '');
+                          const desc = (unfolded.split(/\r?\n/).find(l => l.startsWith('DESCRIPTION:')) || '');
+                          const escC = desc.includes('\\,');
+                          const escS = desc.includes('\\;');
+                          const escN = /\\n/i.test(desc) && desc.includes('Alpha') && desc.includes('Delta');
+                          return { hasDtend, hasDuration, xorTiming, escC, escS, escN };
+                        }""")
+                        if ic["xorTiming"] and ic["escC"] and ic["escS"] and ic["escN"]:
+                            record("T5", "buildICS emits DTEND xor DURATION and escapes , ; newline", "denied", "PASS", "RFC 5545 timing & escaping verified")
+                        else:
+                            record("T5", "buildICS emits DTEND xor DURATION and escapes , ; newline", "denied", "FAIL", f"DTEND={ic['hasDtend']}, DURATION={ic['hasDuration']}, escaped(,/;\\n)=({ic['escC']}/{ic['escS']}/{ic['escN']})")
+                    except Exception as exc:
+                        record("T5", "buildICS emits DTEND xor DURATION and escapes , ; newline", "denied", "ERROR", str(exc))
+
+                    # T6-denied
+                    try:
+                        if not await pop.evaluate("() => typeof scrapeTab === 'function'"):
+                            raise MissingTargetError("Missing global function scrapeTab")
+                        rd = await pop.evaluate("""async () => {
+                          const tabs = await chrome.tabs.query({ currentWindow: true });
+                          const t = tabs.find(x => x.url && x.url.startsWith('http://127.0.0.1') && !x.active);
+                          if (!t) return { missing: true };
+                          return { scraped: await scrapeTab(t.id) };
+                        }""")
+                        if rd.get("missing"):
+                            raise MissingTargetError("No non-active 127.0.0.1 tab found")
+                        sc = rd.get("scraped")
+                        if sc and sc.get("paragraphs"):
+                            record("T6-denied", "scrapeTab for non-active tab (denied build)", "denied", "PASS", f"Scraped {len(sc['paragraphs'])} paragraphs")
+                        else:
+                            record("T6-denied", "scrapeTab for non-active tab (denied build)", "denied", "FAIL", f"scrapeTab returned {sc} without host_permissions")
+                    except Exception as exc:
+                        record("T6-denied", "scrapeTab for non-active tab (denied build)", "denied", "ERROR", str(exc))
+
+                    # T7
+                    try:
+                        await (await req_el(pop, "#btn-page-collection")).click()
+                        sbox = await req_el(pop, "#search-box")
+                        brem = await req_el(pop, "#btn-remove-only")
+                        await req_state_array(pop, "items")
+                        await req_state_set(pop, "selectedIds")
+                        await pop.evaluate("() => { window.__harness.removedTabIds = []; window.__harness.events = []; }")
+                        await pop.evaluate("() => loadSource('TABS')")
+                        await pop.wait_for_timeout(250)
+
+                        await sbox.fill("")
+                        await sbox.dispatch_event("input")
+                        await pop.wait_for_timeout(150)
+
+                        chks = pop.locator("#collection-list .web-row input[type='checkbox']")
+                        n_chk = await chks.count()
+                        if n_chk < 2:
+                            raise MissingTargetError(f"Expected >=2 tab rows, found {n_chk}")
+                        for i in range(n_chk):
+                            await chks.nth(i).check()
+
+                        await sbox.fill("Self-driving")
+                        await sbox.dispatch_event("input")
+                        await pop.wait_for_timeout(200)
+
+                        vis_ids = await pop.evaluate("() => getVisibleItems().filter(i => state.selectedIds.has(i.id)).map(i => i.rawId)")
+                        tel["dialog_policy"] = "accept"
+                        await brem.click()
+                        await pop.wait_for_timeout(150)
+                        if await pop.locator("#confirm-bar").count() > 0 and await pop.locator("#confirm-bar").first.is_visible():
+                            await (await req_el(pop, "#btn-confirm-yes")).click()
+                        await pop.wait_for_timeout(250)
+
+                        rem_ids = await pop.evaluate("() => window.__harness.removedTabIds.slice()")
+                        if sorted(rem_ids) == sorted(vis_ids) and len(vis_ids) > 0:
+                            record("T7", "Remove after #search-box filter acts ONLY on visible selected tabs", "denied", "PASS", f"Removed exact visible tab IDs {rem_ids}")
+                        else:
+                            record("T7", "Remove after #search-box filter acts ONLY on visible selected tabs", "denied", "FAIL", f"Visible selected={vis_ids}, chrome.tabs.remove received={rem_ids}")
+                    except Exception as exc:
+                        record("T7", "Remove after #search-box filter acts ONLY on visible selected tabs", "denied", "ERROR", str(exc))
+
+                    # T8 (5 sub-steps)
+                    try:
+                        await (await req_el(pop, "#btn-page-collection")).click()
+                        sbox = await req_el(pop, "#search-box")
+                        brem = await req_el(pop, "#btn-remove-only")
+                        await req_state_array(pop, "items")
+                        await req_state_set(pop, "selectedIds")
+                        await sbox.fill("")
+                        await sbox.dispatch_event("input")
+
+                        bm_id = await pop.evaluate("""async (url) => {
+                          window.__harness.removedBookmarkIds = [];
+                          window.__harness.events = [];
+                          const c = await chrome.bookmarks.create({ title: 'Harness Test Bookmark', url });
+                          return String(c.id);
+                        }""", fx["sd_url"])
+
+                        await pop.evaluate("() => loadSource('BOOKMARKS')")
+                        await pop.wait_for_timeout(300)
+
+                        bm_item_id = await pop.evaluate(
+                            "(cid) => { const it = state.items.find(i => String(i.rawId) === cid); return it ? String(it.id) : null; }",
+                            bm_id
+                        )
+                        if not bm_item_id:
+                            raise MissingTargetError(f"Sub-step 1: Bookmark rawId={bm_id} missing in state.items")
+                        await pop.evaluate("() => { state.selectedIds.clear(); renderCollection(); }")
+                        await pop.wait_for_timeout(100)
+                        bm_row = await req_row_by_item_id(pop, bm_item_id)
+                        await bm_row.locator("input[type='checkbox']").check()
+
+                        tel["dialog_policy"] = "dismiss"
+                        d_idx = len(tel["dialogs"])
+                        await brem.click()
+                        await pop.wait_for_timeout(250)
+
+                        has_bar = (await pop.locator("#confirm-bar").count()) > 0
+                        bar_vis = await pop.locator("#confirm-bar").first.is_visible() if has_bar else False
+                        dlgs_1 = tel["dialogs"][d_idx:]
+                        rem_1 = await pop.evaluate("() => window.__harness.removedBookmarkIds.slice()")
+
+                        if (not bar_vis and len(dlgs_1) == 0) or len(rem_1) > 0:
+                            record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", f"Sub-step 2 failed: confirm_bar_visible={bar_vis}, dialogs={len(dlgs_1)}, removals_so_far={rem_1}")
+                        else:
+                            bar_ok, bar_err = True, ""
+                            if bar_vis:
+                                btxt = (await pop.locator("#confirm-bar").first.inner_text()).strip()
+                                if "1" not in btxt or "bookmark" not in btxt.lower():
+                                    bar_ok = False
+                                    bar_err = f"Sub-step 2 failed: #confirm-bar text {btxt!r} missing count '1' or 'Bookmarks'"
+                            if not bar_ok:
+                                record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", bar_err)
+                            else:
+                                if bar_vis:
+                                    await (await req_el(pop, "#btn-confirm-no")).click()
+                                    await pop.wait_for_timeout(200)
+                                rem_2 = await pop.evaluate("() => window.__harness.removedBookmarkIds.slice()")
+                                still_listed = (await pop.locator(f"#collection-list [data-id='{bm_item_id}']").count()) > 0
+                                bar_vis_after_no = (await pop.locator("#confirm-bar").first.is_visible()) if has_bar else False
+                                if len(rem_2) != 0 or not still_listed or bar_vis_after_no:
+                                    record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", f"Sub-step 3 failed: removals={rem_2}, row_listed={still_listed}, bar_visible={bar_vis_after_no}")
+                                else:
+                                    bm_row2 = await req_row_by_item_id(pop, bm_item_id)
+                                    chk2 = bm_row2.locator("input[type='checkbox']")
+                                    if not await chk2.is_checked():
+                                        await chk2.check()
+                                    tel["dialog_policy"] = "accept"
+                                    d_idx2 = len(tel["dialogs"])
+                                    await brem.click()
+                                    await pop.wait_for_timeout(200)
+
+                                    confirm_ts = None
+                                    if has_bar and await pop.locator("#confirm-bar").first.is_visible():
+                                        byes = await req_el(pop, "#btn-confirm-yes")
+                                        confirm_ts = await pop.evaluate("() => Date.now()")
+                                        await pop.wait_for_timeout(20)
+                                        await byes.click()
+                                    elif len(tel["dialogs"]) > d_idx2:
+                                        confirm_ts = tel["dialogs"][d_idx2]["ts"]
+
+                                    await pop.wait_for_timeout(250)
+                                    rem_3 = await pop.evaluate("() => window.__harness.removedBookmarkIds.map(String)")
+                                    if rem_3 != [bm_id]:
+                                        record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", f"Sub-step 4 failed: expected [{bm_id!r}], got {rem_3}")
+                                    else:
+                                        remove_ts = await pop.evaluate("""() => {
+                                          const ev = window.__harness.events.find(e => e.type === 'bookmarks.remove');
+                                          return ev ? ev.ts : null;
+                                        }""")
+                                        if confirm_ts is not None and remove_ts is not None and confirm_ts < remove_ts:
+                                            record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "PASS", f"All 5 sub-steps passed (id={bm_id}, confirm_ts={confirm_ts} < remove_ts={remove_ts})")
+                                        else:
+                                            record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "FAIL", f"Sub-step 5 failed: confirm_ts={confirm_ts} not < remove_ts={remove_ts}")
+                    except Exception as exc:
+                        record("T8", "Bookmark Remove enforces confirmation (No=noop, Yes=delete, ts ordered)", "denied", "ERROR", str(exc))
+
+                    # T9
+                    try:
+                        await (await req_el(pop, "#btn-page-studio")).click()
+                        finp = await req_el(pop, "#page-studio input[type='file']")
+                        await finp.set_input_files(str(txt_site_c))
+                        await pop.wait_for_timeout(250)
+                        await req_state_array(pop, "uploadedRawEntries")
+                        await req_state_array(pop, "deduplicatedEntries")
+                        cnts = await pop.evaluate("() => ({ raw: state.uploadedRawEntries.length, dedup: state.deduplicatedEntries.length })")
+                        if cnts["dedup"] == 2:
+                            record("T9", "Site (c) shared 24-title / 32-URL suffix pair keeps 2 unique in state.deduplicatedEntries", "denied", "PASS", f"state.deduplicatedEntries.length={cnts['dedup']}/2")
+                        else:
+                            record("T9", "Site (c) shared 24-title / 32-URL suffix pair keeps 2 unique in state.deduplicatedEntries", "denied", "FAIL", f"Uploaded {cnts['raw']} distinct URLs, state.deduplicatedEntries.length={cnts['dedup']}")
+                    except Exception as exc:
+                        record("T9", "Site (c) shared 24-title / 32-URL suffix pair keeps 2 unique in state.deduplicatedEntries", "denied", "ERROR", str(exc))
+
+                    console_errors.extend(f"[denied:console] {m}" for m in tel["console_errors"])
+                    console_errors.extend(f"[denied:pageerror] {m}" for m in tel["page_errors"])
+                finally:
+                    await ctx.close()
+
+                # GRANTED BUILD: T6-granted
+                ctx_g, pop_g, tel_g, mode_g = await launch_session(p, granted_dir, granted_id, fx["five_tabs"], xvfb, tmp_root)
+                modes_used["granted"] = mode_g
+                try:
+                    try:
+                        if not await pop_g.evaluate("() => typeof scrapeTab === 'function'"):
+                            raise MissingTargetError("Missing global function scrapeTab")
+                        rg = await pop_g.evaluate("""async () => {
+                          const tabs = await chrome.tabs.query({ currentWindow: true });
+                          const t = tabs.find(x => x.url && x.url.startsWith('http://127.0.0.1') && !x.active);
+                          if (!t) return { missing: true };
+                          return { scraped: await scrapeTab(t.id) };
+                        }""")
+                        if rg.get("missing"):
+                            raise MissingTargetError("No non-active 127.0.0.1 tab found")
+                        scg = rg.get("scraped")
+                        if scg and len(scg.get("paragraphs", [])) >= 2:
+                            record("T6-granted", "scrapeTab for non-active tab (granted build)", "granted", "PASS", f"Scraped {len(scg['paragraphs'])} paragraphs, wordCount={scg.get('wordCount')}")
+                        else:
+                            record("T6-granted", "scrapeTab for non-active tab (granted build)", "granted", "FAIL", f"Unexpected scrape result: {scg}")
+                    except Exception as exc:
+                        record("T6-granted", "scrapeTab for non-active tab (granted build)", "granted", "ERROR", str(exc))
+
+                    console_errors.extend(f"[granted:console] {m}" for m in tel_g["console_errors"])
+                    console_errors.extend(f"[granted:pageerror] {m}" for m in tel_g["page_errors"])
+                finally:
+                    await ctx_g.close()
+
+            order = {"T1": 1, "T2": 2, "T3": 3, "T4": 4, "T4b": 5, "T5": 6, "T6-denied": 7, "T6-granted": 8, "T7": 9, "T8": 10, "T9": 11}
+            results.sort(key=lambda r: order.get(r["id"], 99))
+            return {
+                "chromium_version": chromium_version,
+                "mode_used": modes_used,
+                "builds": {"denied_id": denied_id, "granted_id": granted_id},
+                "tests": results,
+                "console_errors": console_errors,
+            }
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        xvfb.stop()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Run Chromium MV3 E2E suite.")
+    ap.add_argument("--ext-dir", required=True, help="Path to extension directory")
+    ap.add_argument("--out", required=True, help="Output JSON report path")
+    ap.add_argument("--step", required=True, help="Step key in expected.json")
+    ap.add_argument("--expected", default=str(Path(__file__).resolve().parent / "expected.json"))
+    args = ap.parse_args()
+
+    ext_dir = Path(args.ext_dir).resolve()
+    out_path = Path(args.out).resolve()
+    exp_path = Path(args.expected).resolve()
+
+    if not (ext_dir / "manifest.json").exists():
+        print(f"ERROR: manifest.json not found in {ext_dir}", file=sys.stderr)
+        sys.exit(2)
+    if not exp_path.exists():
+        print(f"ERROR: expected.json not found at {exp_path}", file=sys.stderr)
+        sys.exit(2)
+
+    all_exp = json.loads(exp_path.read_text(encoding="utf-8"))
+    if args.step not in all_exp:
+        print(f"ERROR: Unknown --step {args.step!r}. Valid: {sorted(all_exp.keys())}", file=sys.stderr)
+        sys.exit(2)
+
+    exp_map = all_exp[args.step]
+    before = snapshot_hashes(ext_dir)
+    commit = detect_git_commit(ext_dir)
+
+    data = asyncio.run(run_suite(ext_dir, exp_map))
+
+    if snapshot_hashes(ext_dir) != before:
+        print("ERROR: --ext-dir files were mutated during E2E run!", file=sys.stderr)
+        sys.exit(3)
+
+    actual_map = {t["id"]: t["status"] for t in data["tests"]}
+    mismatches = []
+    for tid, exp_st in exp_map.items():
+        act_st = actual_map.get(tid, "MISSING")
+        if act_st != exp_st:
+            mismatches.append(f"MISMATCH [{args.step}] {tid}: expected={exp_st}, actual={act_st}")
+    for tid, act_st in actual_map.items():
+        if tid not in exp_map:
+            mismatches.append(f"MISMATCH [{args.step}] {tid}: unexpected test (actual={act_st})")
+
+    counts = {"PASS": 0, "FAIL": 0, "ERROR": 0}
+    for t in data["tests"]:
+        counts[t["status"]] = counts.get(t["status"], 0) + 1
+
+    report = {
+        "step": args.step,
+        "commit": commit,
+        "chromium_version": data["chromium_version"],
+        "mode_used": data["mode_used"],
+        "builds": data["builds"],
+        "summary": {
+            "total": len(data["tests"]),
+            "pass": counts["PASS"],
+            "fail": counts["FAIL"],
+            "error": counts["ERROR"],
+            "mismatches": len(mismatches),
+        },
+        "tests": data["tests"],
+        "mismatches": mismatches,
+        "console_errors": data["console_errors"],
+    }
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    if mismatches:
+        for m in mismatches:
+            print(m)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
