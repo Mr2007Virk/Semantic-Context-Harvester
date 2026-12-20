@@ -317,6 +317,10 @@
 
     .cal-mini-row { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; margin-top: 3px; }
 
+    .confirm-bar { display: flex; align-items: center; justify-content: space-between; padding: 6px 11px; border-top: 1px solid var(--neon-red); background: #120408; gap: 8px; font-size: 10px; color: var(--fg-white); }
+    .confirm-bar[hidden] { display: none !important; }
+    .confirm-msg { flex: 1; line-height: 1.3; }
+    .confirm-actions { display: flex; gap: 4px; flex-shrink: 0; }
     .bottom-bar {
       display: flex; align-items: center; justify-content: space-between;
       padding: 7px 11px; border-top: 1px solid var(--border-subtle); background: var(--bg-black); gap: 5px;
@@ -408,6 +412,13 @@
         </aside>
       </div>
 
+      <div id="confirm-bar" class="confirm-bar" role="alertdialog" hidden>
+        <span id="confirm-msg" class="confirm-msg"></span>
+        <div class="confirm-actions">
+          <button id="btn-confirm-yes" type="button" class="btn-ghost active-red">Confirm</button>
+          <button id="btn-confirm-no" type="button" class="btn-ghost">Cancel</button>
+        </div>
+      </div>
       <footer class="bottom-bar">
         <div class="bottom-left">
           <input type="checkbox" id="chk-select-all" class="chk-box" title="Select All">

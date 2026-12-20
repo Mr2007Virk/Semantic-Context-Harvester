@@ -169,6 +169,7 @@ function shouldIncludeSummaryInDoc(item) {
 }
 
 function switchPage(pageName) {
+  cancelConfirmBar();
   state.activePage = pageName;
   document.getElementById('page-collection').classList.toggle('hidden', pageName !== 'COLLECTION');
   document.getElementById('page-studio').classList.toggle('hidden', pageName !== 'STUDIO');
@@ -177,6 +178,7 @@ function switchPage(pageName) {
 }
 
 async function loadSource(src) {
+  cancelConfirmBar();
   state.source = src;
   state.selectedIds.clear();
   state.filterOnlyMatches = false;
@@ -235,7 +237,16 @@ function renderCollection() {
 
   document.getElementById('stat-hosts').textContent = `${byHost.size} sites`;
   document.getElementById('stat-items').textContent = `${visible.length} pages`;
-  document.getElementById('selected-counter').textContent = `${state.selectedIds.size} of ${visible.length} selected`;
+  const visibleIds = new Set(visible.map(i => i.id)), seenAllUrls = new Set();
+  let hiddenSelected = 0;
+  for (const item of state.items) {
+    const nu = normalizeUrl(item.url);
+    if (seenAllUrls.has(nu)) continue;
+    seenAllUrls.add(nu);
+    if (state.selectedIds.has(item.id) && !visibleIds.has(item.id)) hiddenSelected++;
+  }
+  const visibleSelected = visible.filter(i => state.selectedIds.has(i.id)).length;
+  document.getElementById('selected-counter').textContent = visibleSelected + ' selected (' + hiddenSelected + ' hidden)';
 
   const masterChk = document.getElementById('chk-select-all');
   if (masterChk) masterChk.checked = visible.length > 0 && visible.every(i => state.selectedIds.has(i.id));
@@ -307,6 +318,7 @@ function createWebRow(item) {
 
   row.querySelector('.row-chk').addEventListener('click', e => {
     e.stopPropagation();
+    cancelConfirmBar();
     if (e.target.checked) state.selectedIds.add(item.id);
     else state.selectedIds.delete(item.id);
     renderCollection();
@@ -332,8 +344,13 @@ async function openNeonSideline(item) {
   const inDoc = shouldIncludeSummaryInDoc(item);
 
   document.getElementById('neon-sideline').classList.remove('hidden');
-  document.getElementById('side-domain').textContent = `${host} • ${rule.status === 'skip' ? 'SKIP' : 'USEFUL'}`;
-  document.getElementById('side-domain').style.color = rule.status === 'skip' ? 'var(--neon-red)' : 'var(--neon-green)';
+  const statusLabel = rule.status === 'skip' ? 'SKIP' : (rule.status === 'informative' ? 'USEFUL' : 'UNRATED');
+  const statusColor = rule.status === 'skip' ? 'var(--neon-red)' : (rule.status === 'informative' ? 'var(--neon-green)' : 'var(--fg-muted)');
+  document.getElementById('side-domain').textContent = host + ' • ' + statusLabel;
+  document.getElementById('side-domain').style.color = statusColor;
+  const pageOv = state.settings.page_overrides[normalizeUrl(item.url)]?.status || null;
+  document.getElementById('btn-page-useful').classList.toggle('useful-on', pageOv === 'informative');
+  document.getElementById('btn-page-skip').classList.toggle('skip-on', pageOv === 'skip');
   document.getElementById('side-title').textContent = item.title;
 
   const urlEl = document.getElementById('side-url');
@@ -419,7 +436,25 @@ function renderSidelineLinks(title, host) {
   }
 }
 
-function getSelectedList() { return state.items.filter(i => state.selectedIds.has(i.id)); }
+function getSelectedList() { return getVisibleItems().filter(i => state.selectedIds.has(i.id)); }
+function getSourceLabel(src) { return src === 'BOOKMARKS' ? 'Bookmarks' : (src === 'READING' ? 'Reading List' : 'Tabs'); }
+function openConfirmBar(message, onConfirm) {
+  state.confirmAction = onConfirm;
+  const bar = document.getElementById('confirm-bar'), msg = document.getElementById('confirm-msg');
+  if (msg) msg.textContent = message;
+  if (bar) bar.hidden = false;
+  const rmBtn = document.getElementById('btn-remove-only'), scBtn = document.getElementById('btn-save-close');
+  if (rmBtn) rmBtn.disabled = true;
+  if (scBtn) scBtn.disabled = true;
+}
+function cancelConfirmBar() {
+  state.confirmAction = null;
+  const bar = document.getElementById('confirm-bar');
+  if (bar) bar.hidden = true;
+  const rmBtn = document.getElementById('btn-remove-only'), scBtn = document.getElementById('btn-save-close');
+  if (rmBtn) rmBtn.disabled = false;
+  if (scBtn) scBtn.disabled = false;
+}
 
 async function ensureScraped(item) {
   let scraped = state.scrapeCache.get(item.id);
@@ -495,26 +530,17 @@ async function removeBrowserItems(list) {
 
 async function exportAndMaybeClose(fmt, closeAfter) {
   const sel = getSelectedList();
-  if (!sel.length) {
-    alert("Please select at least one item to export.");
-    return;
-  }
+  if (!sel.length) return;
   const d = new Date().toISOString().split('T')[0];
-  if (fmt === 'TXT') {
-    const content = await formatTxtWithContext(sel);
-    downloadBlob(content, `saved_tabs_dossier_${d}.txt`, 'text/plain;charset=utf-8');
-  } else {
-    const content = await formatMdWithContext(sel);
-    downloadBlob(content, `saved_notes_dossier_${d}.md`, 'text/markdown;charset=utf-8');
+  if (fmt === 'TXT') downloadBlob(await formatTxtWithContext(sel), 'saved_tabs_dossier_' + d + '.txt', 'text/plain;charset=utf-8');
+  else downloadBlob(await formatMdWithContext(sel), 'saved_notes_dossier_' + d + '.md', 'text/markdown;charset=utf-8');
+  if (closeAfter) {
+    const itemsToClose = [...sel], srcLabel = getSourceLabel(state.source);
+    openConfirmBar('File saved? Close ' + itemsToClose.length + ' items now? (' + srcLabel + ')', async () => {
+      await removeBrowserItems(itemsToClose);
+      await loadSource(state.source);
+    });
   }
-  if (closeAfter) { await removeBrowserItems(sel); await loadSource(state.source); }
-}
-
-function getCalWindow() {
-  const offsetMin = parseInt(document.getElementById('cal-offset')?.value || '60', 10);
-  const start = new Date(Date.now() + offsetMin * 60000);
-  const end = new Date(start.getTime() + 45 * 60000);
-  return { start, end };
 }
 
 async function handleStudioUpload(fileList) {
@@ -627,135 +653,64 @@ function downloadBlob(content, filename, mimeType) {
 function bindEvents() {
   document.getElementById('btn-page-collection').addEventListener('click', () => switchPage('COLLECTION'));
   document.getElementById('btn-page-studio').addEventListener('click', () => switchPage('STUDIO'));
-  document.getElementById('btn-view-mode').addEventListener('click', e => {
-    state.viewMode = state.viewMode === 'GROUPED' ? 'FLAT' : 'GROUPED';
-    e.currentTarget.textContent = state.viewMode === 'GROUPED' ? 'By Website' : 'Flat List';
-    renderCollection();
-  });
-  document.getElementById('btn-hide-skipped').addEventListener('click', () => {
-    state.settings.hide_skipped = !state.settings.hide_skipped;
-    saveSettings(); renderCollection();
-  });
-
-  document.getElementById('btn-toggle-doc-summary').addEventListener('click', () => {
-    state.includeDocSummaries = !state.includeDocSummaries;
-    applyTopUI();
-    renderCollection();
-  });
-
+  document.getElementById('btn-view-mode').addEventListener('click', e => { cancelConfirmBar(); state.viewMode = state.viewMode === 'GROUPED' ? 'FLAT' : 'GROUPED'; e.currentTarget.textContent = state.viewMode === 'GROUPED' ? 'By Website' : 'Flat List'; renderCollection(); });
+  document.getElementById('btn-hide-skipped').addEventListener('click', () => { cancelConfirmBar(); state.settings.hide_skipped = !state.settings.hide_skipped; saveSettings(); renderCollection(); });
+  document.getElementById('btn-toggle-doc-summary').addEventListener('click', () => { state.includeDocSummaries = !state.includeDocSummaries; applyTopUI(); renderCollection(); });
   const srcMap = [['src-tabs', 'TABS'], ['src-bookmarks', 'BOOKMARKS'], ['src-reading', 'READING']];
-  for (const [id, src] of srcMap) {
-    document.getElementById(id).addEventListener('click', () => {
-      for (const [oid] of srcMap) document.getElementById(oid).classList.toggle('active-pill', oid === id);
-      loadSource(src);
-    });
-  }
-
-  document.getElementById('search-box').addEventListener('input', e => { state.searchQuery = e.target.value; renderCollection(); });
-  document.getElementById('chk-select-all').addEventListener('change', e => {
-    for (const item of getVisibleItems()) {
-      if (e.target.checked) state.selectedIds.add(item.id);
-      else state.selectedIds.delete(item.id);
-    }
-    renderCollection();
-  });
-
+  for (const [id, src] of srcMap) document.getElementById(id).addEventListener('click', () => { for (const [oid] of srcMap) document.getElementById(oid).classList.toggle('active-pill', oid === id); loadSource(src); });
+  document.getElementById('search-box').addEventListener('input', e => { cancelConfirmBar(); state.searchQuery = e.target.value; renderCollection(); });
+  document.getElementById('chk-select-all').addEventListener('change', e => { cancelConfirmBar(); for (const item of getVisibleItems()) { if (e.target.checked) state.selectedIds.add(item.id); else state.selectedIds.delete(item.id); } renderCollection(); });
   document.getElementById('btn-save-close').addEventListener('click', () => exportAndMaybeClose('TXT', true));
   document.getElementById('btn-save-txt').addEventListener('click', () => exportAndMaybeClose('TXT', false));
   document.getElementById('btn-save-md').addEventListener('click', () => exportAndMaybeClose('MD', false));
   document.getElementById('btn-save-ics-batch').addEventListener('click', () => {
-    const sel = getSelectedList();
-    const list = sel.length ? sel : getVisibleItems().filter(i => getEffectiveRule(i).status !== 'skip');
+    const sel = getSelectedList(), list = sel.length ? sel : getVisibleItems().filter(i => getEffectiveRule(i).status !== 'skip');
     if (!list.length) return;
     const { start, end } = getCalWindow();
-    const ics = buildICS([{ uid: `batch-${Date.now()}@harvester`, start, end, summary: `Focus Block (${list.length} items)`, description: list.map(i => `${i.title} - ${i.url}`).join('\n'), url: list[0].url }]);
-    downloadBlob(ics, 'batch-study-block.ics', 'text/calendar;charset=utf-8');
+    downloadBlob(buildICS([{ uid: 'batch-' + Date.now() + '@harvester', start, end, summary: 'Focus Block (' + list.length + ' items)', description: list.map(i => i.title + ' - ' + i.url).join('\n'), url: list[0].url }]), 'batch-study-block.ics', 'text/calendar;charset=utf-8');
   });
-  document.getElementById('btn-remove-only').addEventListener('click', async () => {
+  document.getElementById('btn-remove-only').addEventListener('click', () => {
     const sel = getSelectedList();
     if (!sel.length) return;
-    await removeBrowserItems(sel); await loadSource(state.source);
+    const toRemove = [...sel], srcLabel = getSourceLabel(state.source);
+    openConfirmBar('Remove ' + toRemove.length + ' selected ' + (toRemove.length === 1 ? 'item' : 'items') + ' from ' + srcLabel + '?', async () => { await removeBrowserItems(toRemove); await loadSource(state.source); });
   });
-
-  document.getElementById('btn-close-sideline').addEventListener('click', () => {
-    state.lockedItemId = null;
-    document.getElementById('neon-sideline').classList.add('hidden');
-    renderCollection();
-  });
-
+  document.getElementById('btn-confirm-yes').addEventListener('click', async () => { const fn = state.confirmAction; cancelConfirmBar(); if (fn) await fn(); });
+  document.getElementById('btn-confirm-no').addEventListener('click', () => cancelConfirmBar());
+  document.addEventListener('keydown', e => { const bar = document.getElementById('confirm-bar'); if (e.key === 'Escape' && bar && !bar.hidden) { e.preventDefault(); cancelConfirmBar(); } });
+  document.getElementById('btn-close-sideline').addEventListener('click', () => { state.lockedItemId = null; document.getElementById('neon-sideline').classList.add('hidden'); renderCollection(); });
   document.getElementById('collection-list').addEventListener('click', e => {
     const colBtn = e.target.closest('button[data-action="collapse"]');
-    if (colBtn) {
-      const h = colBtn.dataset.host;
-      if (state.collapsedHosts.has(h)) state.collapsedHosts.delete(h);
-      else state.collapsedHosts.add(h);
-      renderCollection(); return;
-    }
+    if (colBtn) { const h = colBtn.dataset.host; if (state.collapsedHosts.has(h)) state.collapsedHosts.delete(h); else state.collapsedHosts.add(h); renderCollection(); return; }
     const hChk = e.target.closest('.host-chk');
-    if (hChk) {
-      const h = hChk.dataset.host;
-      for (const it of getVisibleItems().filter(x => getHostname(x.url) === h)) {
-        if (hChk.checked) state.selectedIds.add(it.id);
-        else state.selectedIds.delete(it.id);
-      }
-      renderCollection(); return;
-    }
+    if (hChk) { cancelConfirmBar(); const h = hChk.dataset.host; for (const it of getVisibleItems().filter(x => getHostname(x.url) === h)) { if (hChk.checked) state.selectedIds.add(it.id); else state.selectedIds.delete(it.id); } renderCollection(); return; }
     const actBtn = e.target.closest('button[data-action]');
     if (!actBtn) return;
     const { action, host } = actBtn.dataset;
-    if (action === 'host-useful') { state.settings.domain_preferences[host] = { status: 'informative' }; saveSettings(); renderCollection(); }
-    else if (action === 'host-skip') { state.settings.domain_preferences[host] = { status: 'skip' }; saveSettings(); renderCollection(); }
-    else if (action === 'host-ics') {
+    if (action === 'host-useful') {
+      cancelConfirmBar();
+      if (state.settings.domain_preferences[host]?.status === 'informative') delete state.settings.domain_preferences[host];
+      else state.settings.domain_preferences[host] = { status: 'informative' };
+      saveSettings(); if (state.activeItem && getHostname(state.activeItem.url) === host) openNeonSideline(state.activeItem); renderCollection();
+    } else if (action === 'host-skip') {
+      cancelConfirmBar();
+      if (state.settings.domain_preferences[host]?.status === 'skip') delete state.settings.domain_preferences[host];
+      else state.settings.domain_preferences[host] = { status: 'skip' };
+      saveSettings(); if (state.activeItem && getHostname(state.activeItem.url) === host) openNeonSideline(state.activeItem); renderCollection();
+    } else if (action === 'host-ics') {
       const group = getVisibleItems().filter(x => getHostname(x.url) === host);
       if (!group.length) return;
       const { start, end } = getCalWindow();
-      const ics = buildICS([{ uid: `host-${Date.now()}@harvester`, start, end, summary: `Focus: ${host} (${group.length} pages)`, description: group.map(i => `${i.title} - ${i.url}`).join('\n'), url: group[0].url }]);
-      downloadBlob(ics, `cluster-${host}.ics`, 'text/calendar;charset=utf-8');
+      downloadBlob(buildICS([{ uid: 'host-' + Date.now() + '@harvester', start, end, summary: 'Focus: ' + host + ' (' + group.length + ' pages)', description: group.map(i => i.title + ' - ' + i.url).join('\n'), url: group[0].url }]), 'cluster-' + host + '.ics', 'text/calendar;charset=utf-8');
     }
   });
-
-  document.getElementById('btn-page-useful').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    state.settings.page_overrides[normalizeUrl(state.activeItem.url)] = { status: 'informative' };
-    saveSettings(); openNeonSideline(state.activeItem); renderCollection();
-  });
-  document.getElementById('btn-page-skip').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    state.settings.page_overrides[normalizeUrl(state.activeItem.url)] = { status: 'skip' };
-    saveSettings(); openNeonSideline(state.activeItem); renderCollection();
-  });
-
-  document.getElementById('btn-include-in-doc').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    const u = normalizeUrl(state.activeItem.url);
-    const curr = shouldIncludeSummaryInDoc(state.activeItem);
-    state.pageDocIncludes[u] = !curr;
-    openNeonSideline(state.activeItem);
-    renderCollection();
-  });
-
-  document.getElementById('btn-cal-ics').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    const { start, end } = getCalWindow();
-    const ics = buildICS([{ uid: `item-${Date.now()}@harvester`, start, end, summary: `Read: ${state.activeItem.title}`, description: `Source: ${state.activeItem.url}`, url: state.activeItem.url }]);
-    downloadBlob(ics, `reminder-${getHostname(state.activeItem.url)}.ics`, 'text/calendar;charset=utf-8');
-  });
-  document.getElementById('btn-cal-google').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    const { start, end } = getCalWindow();
-    window.open(`https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent('Read: ' + state.activeItem.title)}&dates=${formatICSDate(start)}/${formatICSDate(end)}&details=${encodeURIComponent(state.activeItem.url)}`, '_blank', 'noopener');
-  });
-  document.getElementById('btn-cal-outlook').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    const start = new Date(Date.now() + 3600000);
-    const end = new Date(start.getTime() + 45 * 60000);
-    window.open(`https://outlook.live.com/calendar/0/deeplink/compose?path=/calendar/action/compose&rru=addevent&subject=${encodeURIComponent('Read: ' + state.activeItem.title)}&startdt=${encodeURIComponent(start.toISOString())}&enddt=${encodeURIComponent(end.toISOString())}&body=${encodeURIComponent(state.activeItem.url)}`, '_blank', 'noopener');
-  });
-  document.getElementById('btn-cal-yahoo').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    const start = new Date(Date.now() + 3600000);
-    window.open(`https://calendar.yahoo.com/?v=60&title=${encodeURIComponent('Read: ' + state.activeItem.title)}&st=${formatICSDate(start)}&dur=0045&desc=${encodeURIComponent(state.activeItem.url)}`, '_blank', 'noopener');
-  });
+  document.getElementById('btn-page-useful').addEventListener('click', () => { if (!state.activeItem) return; cancelConfirmBar(); const u = normalizeUrl(state.activeItem.url); if (state.settings.page_overrides[u]?.status === 'informative') delete state.settings.page_overrides[u]; else state.settings.page_overrides[u] = { status: 'informative' }; saveSettings(); openNeonSideline(state.activeItem); renderCollection(); });
+  document.getElementById('btn-page-skip').addEventListener('click', () => { if (!state.activeItem) return; cancelConfirmBar(); const u = normalizeUrl(state.activeItem.url); if (state.settings.page_overrides[u]?.status === 'skip') delete state.settings.page_overrides[u]; else state.settings.page_overrides[u] = { status: 'skip' }; saveSettings(); openNeonSideline(state.activeItem); renderCollection(); });
+  document.getElementById('btn-include-in-doc').addEventListener('click', () => { if (!state.activeItem) return; const u = normalizeUrl(state.activeItem.url); state.pageDocIncludes[u] = !shouldIncludeSummaryInDoc(state.activeItem); openNeonSideline(state.activeItem); renderCollection(); });
+  document.getElementById('btn-cal-ics').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); downloadBlob(buildICS([{ uid: 'item-' + Date.now() + '@harvester', start, end, summary: 'Read: ' + state.activeItem.title, description: 'Source: ' + state.activeItem.url, url: state.activeItem.url }]), 'reminder-' + getHostname(state.activeItem.url) + '.ics', 'text/calendar;charset=utf-8'); });
+  document.getElementById('btn-cal-google').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); window.open('https://calendar.google.com/calendar/render?action=TEMPLATE&text=' + encodeURIComponent('Read: ' + state.activeItem.title) + '&dates=' + formatICSDate(start) + '/' + formatICSDate(end) + '&details=' + encodeURIComponent(state.activeItem.url), '_blank', 'noopener'); });
+  document.getElementById('btn-cal-outlook').addEventListener('click', () => { if (!state.activeItem) return; const start = new Date(Date.now() + 3600000), end = new Date(start.getTime() + 45 * 60000); window.open('https://outlook.live.com/calendar/0/deeplink/compose?path=/calendar/action/compose&rru=addevent&subject=' + encodeURIComponent('Read: ' + state.activeItem.title) + '&startdt=' + encodeURIComponent(start.toISOString()) + '&enddt=' + encodeURIComponent(end.toISOString()) + '&body=' + encodeURIComponent(state.activeItem.url), '_blank', 'noopener'); });
+  document.getElementById('btn-cal-yahoo').addEventListener('click', () => { if (!state.activeItem) return; const start = new Date(Date.now() + 3600000); window.open('https://calendar.yahoo.com/?v=60&title=' + encodeURIComponent('Read: ' + state.activeItem.title) + '&st=' + formatICSDate(start) + '&dur=0045&desc=' + encodeURIComponent(state.activeItem.url), '_blank', 'noopener'); });
 
   const dropZone = document.getElementById('studio-drop-zone');
   const fileIn = document.getElementById('studio-file-input');
