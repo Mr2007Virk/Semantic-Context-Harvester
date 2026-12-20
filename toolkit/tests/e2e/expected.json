@@ -118,5 +118,37 @@
     "T9b": "PASS",
     "T10": "PASS",
     "T11": "PASS"
+  },
+  "step7": {
+    "T1": "PASS",
+    "T2": "PASS",
+    "T3": "PASS",
+    "T4": "PASS",
+    "T4b": "PASS",
+    "T5": "PASS",
+    "T6-denied": "PASS",
+    "T6-granted": "PASS",
+    "T7": "PASS",
+    "T8": "PASS",
+    "T9": "PASS",
+    "T9b": "PASS",
+    "T10": "PASS",
+    "T11": "PASS"
+  },
+  "final": {
+    "T1": "PASS",
+    "T2": "PASS",
+    "T3": "PASS",
+    "T4": "PASS",
+    "T4b": "PASS",
+    "T5": "PASS",
+    "T6-denied": "PASS",
+    "T6-granted": "PASS",
+    "T7": "PASS",
+    "T8": "PASS",
+    "T9": "PASS",
+    "T9b": "PASS",
+    "T10": "PASS",
+    "T11": "PASS"
   }
 }

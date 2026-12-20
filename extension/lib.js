@@ -93,13 +93,28 @@ function migrateSettings(settings) {
   }
 
   out.page_overrides = newOverrides;
+
+  if (out.include_doc_summaries === undefined) out.include_doc_summaries = true;
+  else if (typeof out.include_doc_summaries !== 'boolean') { out.include_doc_summaries = Boolean(out.include_doc_summaries); changed = true; }
+
+  const rawDocInc = (src.page_doc_includes && typeof src.page_doc_includes === 'object' && !Array.isArray(src.page_doc_includes)) ? src.page_doc_includes : {};
+  if (src.page_doc_includes !== undefined && (!src.page_doc_includes || typeof src.page_doc_includes !== 'object' || Array.isArray(src.page_doc_includes))) changed = true;
+  const normDocInc = {};
+  for (const k of Object.keys(rawDocInc)) {
+    const nk = normalizeUrl(k);
+    if (!nk) { changed = true; continue; }
+    if (nk !== k) changed = true;
+    normDocInc[nk] = Boolean(rawDocInc[k]);
+  }
+  const incKeys = Object.keys(normDocInc);
+  if (incKeys.length > 1000) {
+    changed = true;
+    for (let i = 0; i < incKeys.length - 1000; i++) delete normDocInc[incKeys[i]];
+  }
+  out.page_doc_includes = normDocInc;
   out.schema_version = 2;
 
-  return {
-    settings: out,
-    changed: changed,
-    collisions: collisions
-  };
+  return { settings: out, changed: changed, collisions: collisions };
 }
 
 function normalizeTitle(title) {
@@ -107,16 +122,88 @@ function normalizeTitle(title) {
   return String(title).trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
-function formatICSDate(date) { return date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, ''); }
+function formatICSDate(date) {
+  const d = (date instanceof Date && !isNaN(date.getTime())) ? date : new Date();
+  return d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+}
+
+function escapeICSText(val) {
+  return String(val ?? '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r\n|\r|\n/g, '\\n');
+}
+
+function foldICSLine(line) {
+  const enc = new TextEncoder();
+  const str = String(line ?? '');
+  if (enc.encode(str).length <= 75) return str;
+  const chunks = [];
+  let cur = '', curBytes = 0;
+  for (const ch of str) {
+    const bLen = enc.encode(ch).length;
+    if (curBytes + bLen > 75 && cur.length > 0) {
+      chunks.push(cur); cur = ' ' + ch; curBytes = 1 + bLen;
+    } else { cur += ch; curBytes += bLen; }
+  }
+  if (cur) chunks.push(cur);
+  return chunks.join('\r\n');
+}
 
 function buildICS(events) {
   const stamp = formatICSDate(new Date());
-  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Semantic Context Harvester//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH'];
-  for (const ev of events) {
-    lines.push('BEGIN:VEVENT', `UID:${ev.uid}`, `DTSTAMP:${stamp}`, `DTSTART:${formatICSDate(ev.start)}`, `DTEND:${formatICSDate(ev.end)}`, 'DURATION:PT45M', `SUMMARY:${ev.summary.replace(/[,;\\]/g, ' ')}`, `DESCRIPTION:${ev.description.replace(/\r?\n/g, '\\n')}`, `URL:${ev.url}`, 'END:VEVENT');
+  const rawLines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Semantic Context Harvester//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH'];
+  const list = Array.isArray(events) ? events : [];
+  for (let i = 0; i < list.length; i++) {
+    const ev = list[i] || {};
+    const start = (ev.start instanceof Date && !isNaN(ev.start.getTime())) ? ev.start : new Date();
+    const end = (ev.end instanceof Date && !isNaN(ev.end.getTime())) ? ev.end : new Date(start.getTime() + 45 * 60000);
+    const uid = String(ev.uid || ('sch-' + Date.now() + '-' + i + '@harvester'));
+    const summary = escapeICSText(ev.summary ?? ev.title ?? 'Study Block');
+    const description = escapeICSText(ev.description ?? '');
+    rawLines.push('BEGIN:VEVENT', 'UID:' + uid, 'DTSTAMP:' + stamp, 'DTSTART:' + formatICSDate(start), 'DTEND:' + formatICSDate(end), 'SUMMARY:' + summary, 'DESCRIPTION:' + description);
+    if (ev.url) rawLines.push('URL:' + String(ev.url).replace(/\r|\n/g, ''));
+    rawLines.push('END:VEVENT');
   }
-  lines.push('END:VCALENDAR');
-  return lines.join('\r\n');
+  rawLines.push('END:VCALENDAR');
+  return rawLines.map(foldICSLine).join('\r\n') + '\r\n';
+}
+
+function computeCalWindow(offsetMinutes, nowMs) {
+  const base = typeof nowMs === 'number' && !isNaN(nowMs) ? nowMs : Date.now();
+  const mins = Number(offsetMinutes);
+  const validMins = (!isNaN(mins) && mins > 0) ? mins : 60;
+  const start = new Date(base + validMins * 60000);
+  const end = new Date(start.getTime() + 45 * 60000);
+  return { start, end };
+}
+
+function buildGoogleCalUrl(opts) {
+  const o = opts || {}, { start, end } = computeCalWindow(60);
+  const s = o.start instanceof Date ? o.start : start, e = o.end instanceof Date ? o.end : end;
+  return 'https://calendar.google.com/calendar/render?action=TEMPLATE&text=' + encodeURIComponent('Read: ' + (o.title ?? '')) + '&dates=' + formatICSDate(s) + '/' + formatICSDate(e) + '&details=' + encodeURIComponent(o.url ?? '');
+}
+
+function buildOutlookCalUrl(opts) {
+  const o = opts || {}, { start, end } = computeCalWindow(60);
+  const s = o.start instanceof Date ? o.start : start, e = o.end instanceof Date ? o.end : end;
+  return 'https://outlook.live.com/calendar/0/deeplink/compose?path=/calendar/action/compose&rru=addevent&subject=' + encodeURIComponent('Read: ' + (o.title ?? '')) + '&startdt=' + encodeURIComponent(s.toISOString()) + '&enddt=' + encodeURIComponent(e.toISOString()) + '&body=' + encodeURIComponent(o.url ?? '');
+}
+
+function buildYahooCalUrl(opts) {
+  const o = opts || {}, { start, end } = computeCalWindow(60);
+  const s = o.start instanceof Date ? o.start : start, e = o.end instanceof Date ? o.end : end;
+  const durMins = Math.max(1, Math.round((e.getTime() - s.getTime()) / 60000));
+  const dur = String(Math.floor(durMins / 60)).padStart(2, '0') + String(durMins % 60).padStart(2, '0');
+  return 'https://calendar.yahoo.com/?v=60&title=' + encodeURIComponent('Read: ' + (o.title ?? '')) + '&st=' + formatICSDate(s) + '&dur=' + dur + '&desc=' + encodeURIComponent(o.url ?? '');
+}
+
+function togglePageDocInclude(mapObj, rawUrl, currentEffective, maxEntries = 1000) {
+  const next = Object.assign({}, mapObj || {});
+  const k = normalizeUrl(rawUrl);
+  if (!k) return next;
+  if (Object.prototype.hasOwnProperty.call(next, k)) { delete next[k]; return next; }
+  next[k] = !Boolean(currentEffective);
+  const keys = Object.keys(next);
+  for (let i = 0; i < keys.length - maxEntries; i++) delete next[keys[i]];
+  return next;
 }
 
 function escapeHTML(str) {
@@ -257,6 +344,13 @@ function createRequestGuard() {
     parseSavedContent,
     toOriginPattern,
     collectNeededOrigins,
-    createRequestGuard
+    createRequestGuard,
+    escapeICSText,
+    foldICSLine,
+    computeCalWindow,
+    buildGoogleCalUrl,
+    buildOutlookCalUrl,
+    buildYahooCalUrl,
+    togglePageDocInclude
   };
 });

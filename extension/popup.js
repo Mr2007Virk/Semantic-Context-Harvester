@@ -11,7 +11,12 @@ const {
   parseSavedContent,
   toOriginPattern,
   collectNeededOrigins,
-  createRequestGuard
+  createRequestGuard,
+  computeCalWindow,
+  buildGoogleCalUrl,
+  buildOutlookCalUrl,
+  buildYahooCalUrl,
+  togglePageDocInclude
 } = SCHLib;
 
 const STORAGE_KEY = 'sch_studio_registry_v4';
@@ -40,6 +45,8 @@ const state = {
     domain_preferences: {},
     page_overrides: {},
     hide_skipped: false,
+    include_doc_summaries: true,
+    page_doc_includes: {},
     director_endpoint: '/api/director',
     vector_endpoint: '/api/vector-search'
   }
@@ -199,6 +206,8 @@ async function saveSettings() {
 }
 
 function applyTopUI() {
+  state.includeDocSummaries = state.settings.include_doc_summaries !== false;
+  state.pageDocIncludes = state.settings.page_doc_includes || {};
   const hideBtn = document.getElementById('btn-hide-skipped');
   if (hideBtn) hideBtn.classList.toggle('active-red', Boolean(state.settings.hide_skipped));
   const docToggleBtn = document.getElementById('btn-toggle-doc-summary');
@@ -218,8 +227,15 @@ function getEffectiveRule(item) {
 
 function shouldIncludeSummaryInDoc(item) {
   const u = normalizeUrl(item.url);
-  if (state.pageDocIncludes[u] !== undefined) return state.pageDocIncludes[u];
-  return state.includeDocSummaries;
+  const map = state.settings.page_doc_includes || {};
+  if (Object.prototype.hasOwnProperty.call(map, u)) return Boolean(map[u]);
+  if (getEffectiveRule(item).status === 'skip') return false;
+  return state.settings.include_doc_summaries !== false;
+}
+
+function getCalWindow() {
+  const raw = document.getElementById('cal-offset')?.value;
+  return computeCalWindow(Number(raw || 60));
 }
 
 function switchPage(pageName) {
@@ -430,7 +446,7 @@ async function openNeonSideline(item) {
   const wordsEl = document.getElementById('side-words');
   renderSidelineLinks(item.title, host);
 
-  if (rule.status === 'skip' && !state.pageDocIncludes[normalizeUrl(item.url)]) {
+  if (rule.status === 'skip' && !(state.settings.page_doc_includes && state.settings.page_doc_includes[normalizeUrl(item.url)])) {
     summaryEl.className = 'sideline-summary skipped-box';
     summaryEl.innerHTML = `Skipped domain (Title &amp; URL only). Click <strong>✔ In Doc</strong> to force extract and include in exported documents.`;
     wordsEl.textContent = 'SKIPPED';
@@ -717,7 +733,7 @@ function bindEvents() {
   document.getElementById('btn-page-studio').addEventListener('click', () => { switchPage('STUDIO'); saveSessionState(); });
   document.getElementById('btn-view-mode').addEventListener('click', e => { cancelConfirmBar(); state.viewMode = state.viewMode === 'GROUPED' ? 'FLAT' : 'GROUPED'; e.currentTarget.textContent = state.viewMode === 'GROUPED' ? 'By Website' : 'Flat List'; saveSessionState(); renderCollection(); });
   document.getElementById('btn-hide-skipped').addEventListener('click', () => { cancelConfirmBar(); state.settings.hide_skipped = !state.settings.hide_skipped; saveSettings(); renderCollection(); });
-  document.getElementById('btn-toggle-doc-summary').addEventListener('click', () => { state.includeDocSummaries = !state.includeDocSummaries; applyTopUI(); renderCollection(); });
+  document.getElementById('btn-toggle-doc-summary').addEventListener('click', () => { state.settings.include_doc_summaries = !(state.settings.include_doc_summaries !== false); applyTopUI(); saveSettings(); renderCollection(); });
   const srcMap = [['src-tabs', 'TABS'], ['src-bookmarks', 'BOOKMARKS'], ['src-reading', 'READING']];
   for (const [id, src] of srcMap) document.getElementById(id).addEventListener('click', () => { for (const [oid] of srcMap) document.getElementById(oid).classList.toggle('active-pill', oid === id); loadSource(src); saveSessionState(); });
   document.getElementById('search-box').addEventListener('input', e => { cancelConfirmBar(); state.searchQuery = e.target.value; saveSessionState(); renderCollection(); });
@@ -769,11 +785,11 @@ function bindEvents() {
   });
   document.getElementById('btn-page-useful').addEventListener('click', () => { if (!state.activeItem) return; cancelConfirmBar(); const u = normalizeUrl(state.activeItem.url); if (state.settings.page_overrides[u]?.status === 'informative') delete state.settings.page_overrides[u]; else state.settings.page_overrides[u] = { status: 'informative' }; saveSettings(); openNeonSideline(state.activeItem); renderCollection(); });
   document.getElementById('btn-page-skip').addEventListener('click', () => { if (!state.activeItem) return; cancelConfirmBar(); const u = normalizeUrl(state.activeItem.url); if (state.settings.page_overrides[u]?.status === 'skip') delete state.settings.page_overrides[u]; else state.settings.page_overrides[u] = { status: 'skip' }; saveSettings(); openNeonSideline(state.activeItem); renderCollection(); });
-  document.getElementById('btn-include-in-doc').addEventListener('click', async () => { if (!state.activeItem) return; const p = state.activeItem.type === 'TAB' ? requestOriginsSync([state.activeItem]) : Promise.resolve(false); const u = normalizeUrl(state.activeItem.url); state.pageDocIncludes[u] = !shouldIncludeSummaryInDoc(state.activeItem); renderCollection(); await p; openNeonSideline(state.activeItem); });
+  document.getElementById('btn-include-in-doc').addEventListener('click', async () => { if (!state.activeItem) return; const p = state.activeItem.type === 'TAB' ? requestOriginsSync([state.activeItem]) : Promise.resolve(false); state.settings.page_doc_includes = togglePageDocInclude(state.settings.page_doc_includes, state.activeItem.url, shouldIncludeSummaryInDoc(state.activeItem), 1000); saveSettings(); renderCollection(); await p; openNeonSideline(state.activeItem); });
   document.getElementById('btn-cal-ics').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); downloadBlob(buildICS([{ uid: 'item-' + Date.now() + '@harvester', start, end, summary: 'Read: ' + state.activeItem.title, description: 'Source: ' + state.activeItem.url, url: state.activeItem.url }]), 'reminder-' + getHostname(state.activeItem.url) + '.ics', 'text/calendar;charset=utf-8'); });
-  document.getElementById('btn-cal-google').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); window.open('https://calendar.google.com/calendar/render?action=TEMPLATE&text=' + encodeURIComponent('Read: ' + state.activeItem.title) + '&dates=' + formatICSDate(start) + '/' + formatICSDate(end) + '&details=' + encodeURIComponent(state.activeItem.url), '_blank', 'noopener'); });
-  document.getElementById('btn-cal-outlook').addEventListener('click', () => { if (!state.activeItem) return; const start = new Date(Date.now() + 3600000), end = new Date(start.getTime() + 45 * 60000); window.open('https://outlook.live.com/calendar/0/deeplink/compose?path=/calendar/action/compose&rru=addevent&subject=' + encodeURIComponent('Read: ' + state.activeItem.title) + '&startdt=' + encodeURIComponent(start.toISOString()) + '&enddt=' + encodeURIComponent(end.toISOString()) + '&body=' + encodeURIComponent(state.activeItem.url), '_blank', 'noopener'); });
-  document.getElementById('btn-cal-yahoo').addEventListener('click', () => { if (!state.activeItem) return; const start = new Date(Date.now() + 3600000); window.open('https://calendar.yahoo.com/?v=60&title=' + encodeURIComponent('Read: ' + state.activeItem.title) + '&st=' + formatICSDate(start) + '&dur=0045&desc=' + encodeURIComponent(state.activeItem.url), '_blank', 'noopener'); });
+  document.getElementById('btn-cal-google').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); window.open(buildGoogleCalUrl({ title: state.activeItem.title, url: state.activeItem.url, start, end }), '_blank', 'noopener'); });
+  document.getElementById('btn-cal-outlook').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); window.open(buildOutlookCalUrl({ title: state.activeItem.title, url: state.activeItem.url, start, end }), '_blank', 'noopener'); });
+  document.getElementById('btn-cal-yahoo').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); window.open(buildYahooCalUrl({ title: state.activeItem.title, url: state.activeItem.url, start, end }), '_blank', 'noopener'); });
 
   const dropZone = document.getElementById('studio-drop-zone');
   const fileIn = document.getElementById('studio-file-input');
