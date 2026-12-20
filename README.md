@@ -33,6 +33,8 @@ A Chrome Manifest V3 extension (`extension/`) and Node.js CLI (`toolkit/dedupe.j
 - **`.ics`:** RFC 5545 `VCALENDAR` (`DTSTART` + `DTEND` only, `UID`, `DTSTAMP`, CRLF endings, `\`/`;`/`,`/`\n` escaping, and 75-octet UTF-8 folding without splitting multibyte characters).
 
 ## Known Limitations
+
+- **First-time host permission prompt:** The first time you export or inspect a non-active tab from a site you have not granted access to, Chrome shows its permission prompt, which closes the extension popup; after you click **Allow**, the grant is saved, so reopen the popup (your selection is restored) and press Save again.
 - **`Save & Close` confirmation:** With no `downloads` permission, the extension cannot detect OS save-dialog completion; it starts the download first and asks `"File saved? Close N items now? (<Source>)"` in `#confirm-bar`.
 - **Non-active tab permissions:** Non-active tabs need a one-time origin grant from a user click; if denied, items keep title & URL and are marked `Not scraped` in the UI and exports.
 - **E2E automation boundary:** Playwright cannot click Chrome's native permission prompt, so `run_e2e.py` injects `127.0.0.1`/`localhost` host permissions into a temp `granted` copy while asserting production `extension/manifest.json` remains untouched (`manifest_clean: true`).

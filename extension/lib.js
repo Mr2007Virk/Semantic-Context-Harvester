@@ -149,8 +149,8 @@ function foldICSLine(line) {
   return chunks.join('\r\n');
 }
 
-function fnv1a32Hex(str) {
-  let h = 0x811c9dc5;
+function fnv1a32Hex(str, seed = 0x811c9dc5) {
+  let h = seed >>> 0;
   const s = String(str ?? '');
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i);
@@ -162,18 +162,27 @@ function fnv1a32Hex(str) {
 function makeDeterministicUid(ev, startDate) {
   const o = ev || {};
   const base = normalizeUrl(o.url) || String(o.summary ?? o.title ?? 'study-block').trim();
-  return 'sch-' + fnv1a32Hex(base + '|' + formatICSDate(startDate)) + '@harvester';
+  const input = base + '|' + formatICSDate(startDate);
+  return 'sch-' + fnv1a32Hex(input, 0x811c9dc5) + fnv1a32Hex(input, 0x9e3779b9) + '@harvester';
 }
 
 function buildICS(events) {
   const stamp = formatICSDate(new Date());
   const rawLines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Semantic Context Harvester//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH'];
   const list = Array.isArray(events) ? events : [];
+  const usedUids = new Map();
   for (let i = 0; i < list.length; i++) {
     const ev = list[i] || {};
     const start = (ev.start instanceof Date && !isNaN(ev.start.getTime())) ? ev.start : new Date();
     const end = (ev.end instanceof Date && !isNaN(ev.end.getTime())) ? ev.end : new Date(start.getTime() + 45 * 60000);
-    const uid = ev.uid ? String(ev.uid) : makeDeterministicUid(ev, start);
+    const baseUid = ev.uid ? String(ev.uid) : makeDeterministicUid(ev, start);
+    const seen = (usedUids.get(baseUid) || 0) + 1;
+    usedUids.set(baseUid, seen);
+    let uid = baseUid;
+    if (seen > 1) {
+      const at = baseUid.indexOf('@');
+      uid = at > 0 ? (baseUid.slice(0, at) + '-' + seen + baseUid.slice(at)) : (baseUid + '-' + seen);
+    }
     const summary = escapeICSText(ev.summary ?? ev.title ?? 'Study Block');
     const description = escapeICSText(ev.description ?? '');
     rawLines.push('BEGIN:VEVENT', 'UID:' + uid, 'DTSTAMP:' + stamp, 'DTSTART:' + formatICSDate(start), 'DTEND:' + formatICSDate(end), 'SUMMARY:' + summary, 'DESCRIPTION:' + description);
@@ -358,6 +367,18 @@ function collectNeededOrigins(items, heldOrigins) {
   return out;
 }
 
+function pruneRestoredSelection(savedIds, items, source, savedSource, ts, now, maxAgeMs = 120000) {
+  if (!Array.isArray(savedIds) || !Array.isArray(items) || !source || source !== savedSource) return [];
+  if (typeof ts !== 'number' || typeof now !== 'number' || !Number.isFinite(ts) || !Number.isFinite(now)) return [];
+  if (now < ts || now - ts > maxAgeMs) return [];
+  const valid = new Set(items.map(it => it && it.id).filter(Boolean));
+  const out = [], seen = new Set();
+  for (const id of savedIds.slice(0, 2000)) {
+    if (typeof id === 'string' && valid.has(id) && !seen.has(id)) { seen.add(id); out.push(id); }
+  }
+  return out;
+}
+
 function createRequestGuard() {
   let seq = 0;
   return {
@@ -395,6 +416,7 @@ function createRequestGuard() {
     countWords,
     fnv1a32Hex,
     makeDeterministicUid,
-    isCurrentWindowActive
+    isCurrentWindowActive,
+    pruneRestoredSelection
   };
 });

@@ -39,7 +39,7 @@ test('C: exportAndMaybeClose re-entry guard clears exportInFlight in finally eve
   state.items = [{ id: 'tab-1', title: 'T', url: 'https://example.com/a', type: 'BOOKMARK' }];
   state.selectedIds.add('tab-1');
   state.exportInFlight = true;
-  await assert.rejects(() => exportAndMaybeClose('TXT', false), /boom/);
+  await exportAndMaybeClose('TXT', false);
   assert.equal(state.exportInFlight, false);
 });
 

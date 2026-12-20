@@ -19,7 +19,8 @@ const {
   togglePageDocInclude,
   matchesSearchQuery,
   countWords,
-  isCurrentWindowActive
+  isCurrentWindowActive,
+  pruneRestoredSelection
 } = SCHLib;
 
 const STORAGE_KEY = 'sch_studio_registry_v4';
@@ -42,6 +43,7 @@ const state = {
   scrapeCache: new Map(),
   heldOrigins: new Set(),
   exportInFlight: false,
+  pendingPermChecked: false,
   uploadedRawEntries: [],
   deduplicatedEntries: [],
   settings: {
@@ -56,6 +58,7 @@ const state = {
 
 const SESSION_KEY = 'sch_ui_session_v1';
 const sidelineGuard = createRequestGuard();
+const loadSourceGuard = createRequestGuard();
 
 async function saveSessionState() {
   if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.session) return;
@@ -93,15 +96,45 @@ async function getCurrentWindowId() {
   return null;
 }
 
+function clearPendingPermMarker() {
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session && typeof chrome.storage.session.remove === 'function') {
+    try {
+      const rp = chrome.storage.session.remove('sch_pending_perm');
+      if (rp && typeof rp.catch === 'function') rp.catch(e => console.warn('[sch] pendingPerm:remove', e));
+    } catch (e) { console.warn('[sch] pendingPerm:remove', e); }
+  }
+}
+
+async function restorePendingPermSelection(reqTok, src) {
+  if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.session || typeof chrome.storage.session.get !== 'function') return;
+  let marker = null;
+  try {
+    const res = await chrome.storage.session.get('sch_pending_perm');
+    marker = res && res.sch_pending_perm ? res.sch_pending_perm : null;
+  } catch (e) { console.warn('[sch] pendingPerm:get', e); return; }
+  if (!marker) return;
+  clearPendingPermMarker();
+  if (!loadSourceGuard.isCurrent(reqTok, src)) return;
+  const restored = pruneRestoredSelection(marker.ids, state.items, state.source, marker.source, marker.ts, Date.now(), 120000);
+  if (restored.length) { state.selectedIds = new Set(restored); renderCollection(); }
+}
+
 function requestOriginsSync(candidates) {
   const origins = collectNeededOrigins(candidates, state.heldOrigins);
   if (!origins.length || typeof chrome === 'undefined' || !chrome.permissions || typeof chrome.permissions.request !== 'function') return Promise.resolve(false);
+  if (chrome.storage && chrome.storage.session && typeof chrome.storage.session.set === 'function') {
+    try {
+      const sp = chrome.storage.session.set({ sch_pending_perm: { ts: Date.now(), source: state.source, ids: [...state.selectedIds].slice(0, 2000) } });
+      if (sp && typeof sp.catch === 'function') sp.catch(e => console.warn('[sch] pendingPerm:set', e));
+    } catch (e) { console.warn('[sch] pendingPerm:set', e); }
+  }
   try {
     return chrome.permissions.request({ origins }).then(granted => {
+      clearPendingPermMarker();
       if (granted) for (const o of origins) state.heldOrigins.add(o);
       return Boolean(granted);
-    }).catch(e => { console.warn('[sch] permissions:request', e); return false; });
-  } catch (e) { console.warn('[sch] permissions:request-sync', e); return Promise.resolve(false); }
+    }).catch(e => { clearPendingPermMarker(); console.warn('[sch] permissions:request', e); return false; });
+  } catch (e) { clearPendingPermMarker(); console.warn('[sch] permissions:request-sync', e); return Promise.resolve(false); }
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
@@ -263,6 +296,7 @@ function switchPage(pageName) {
 }
 
 async function loadSource(src) {
+  const reqTok = loadSourceGuard.next(src);
   cancelConfirmBar();
   sidelineGuard.invalidate();
   state.source = src;
@@ -272,19 +306,28 @@ async function loadSource(src) {
 
   if (src === 'TABS' && chrome?.tabs) {
     const curWinId = await getCurrentWindowId();
+    if (!loadSourceGuard.isCurrent(reqTok, src)) return;
     let tabs = await chrome.tabs.query({ currentWindow: true });
-    if (!tabs.some(t => t.url && /^https?:\/\//i.test(t.url))) tabs = await chrome.tabs.query({});
+    if (!loadSourceGuard.isCurrent(reqTok, src)) return;
+    if (!tabs.some(t => t.url && /^https?:\/\//i.test(t.url))) {
+      tabs = await chrome.tabs.query({});
+      if (!loadSourceGuard.isCurrent(reqTok, src)) return;
+    }
     state.items = tabs.filter(t => t.url && /^https?:\/\//i.test(t.url)).map(t => ({
       id: 'tab-' + t.id, rawId: t.id, title: t.title || t.url, url: t.url, type: 'TAB', active: isCurrentWindowActive(t, curWinId)
     }));
     if (chrome?.permissions?.contains) {
       for (const pat of collectNeededOrigins(state.items, [])) {
-        try { if (await chrome.permissions.contains({ origins: [pat] })) state.heldOrigins.add(pat); }
-        catch (e) { console.warn('[sch] permissions:contains', e); }
+        try {
+          const has = await chrome.permissions.contains({ origins: [pat] });
+          if (!loadSourceGuard.isCurrent(reqTok, src)) return;
+          if (has) state.heldOrigins.add(pat);
+        } catch (e) { console.warn('[sch] permissions:contains', e); }
       }
     }
   } else if (src === 'BOOKMARKS' && chrome?.bookmarks) {
     const tree = await chrome.bookmarks.getTree();
+    if (!loadSourceGuard.isCurrent(reqTok, src)) return;
     const walk = nodes => {
       for (const n of nodes) {
         if (n.url && /^https?:\/\//i.test(n.url)) state.items.push({ id: 'bm-' + n.id, rawId: n.id, title: n.title || n.url, url: n.url, type: 'BOOKMARK', active: false });
@@ -294,9 +337,15 @@ async function loadSource(src) {
     walk(tree);
   } else if (src === 'READING' && chrome?.readingList) {
     const list = await chrome.readingList.query({});
+    if (!loadSourceGuard.isCurrent(reqTok, src)) return;
     state.items = list.map((e, i) => ({ id: 'rl-' + i, rawId: e.url, title: e.title || e.url, url: e.url, type: 'READING', active: false }));
   }
+  if (!loadSourceGuard.isCurrent(reqTok, src)) return;
   renderCollection();
+  if (!state.pendingPermChecked) {
+    state.pendingPermChecked = true;
+    await restorePendingPermSelection(reqTok, src);
+  }
 }
 
 function getVisibleItems() {
@@ -659,6 +708,8 @@ async function exportAndMaybeClose(fmt, closeAfter, permPromise) {
         await loadSource(state.source);
       });
     }
+  } catch (e) {
+    console.warn('[sch] export', e);
   } finally {
     state.exportInFlight = false;
   }
@@ -763,7 +814,7 @@ function bindEvents() {
   for (const [id, src] of srcMap) document.getElementById(id).addEventListener('click', () => { for (const [oid] of srcMap) document.getElementById(oid).classList.toggle('active-pill', oid === id); loadSource(src); saveSessionState(); });
   document.getElementById('search-box').addEventListener('input', e => { cancelConfirmBar(); state.searchQuery = e.target.value; saveSessionState(); renderCollection(); });
   document.getElementById('chk-select-all').addEventListener('change', e => { cancelConfirmBar(); for (const item of getVisibleItems()) { if (e.target.checked) state.selectedIds.add(item.id); else state.selectedIds.delete(item.id); } renderCollection(); });
-  const syncExportClick = (fmt, closeAfter) => { if (state.exportInFlight) return; state.exportInFlight = true; const sel = getSelectedList().filter(it => it.type === 'TAB' && shouldIncludeSummaryInDoc(it)); const p = requestOriginsSync(sel); exportAndMaybeClose(fmt, closeAfter, p); };
+  const syncExportClick = (fmt, closeAfter) => { if (state.exportInFlight) return; state.exportInFlight = true; try { const sel = getSelectedList().filter(it => it.type === 'TAB' && shouldIncludeSummaryInDoc(it)); const p = requestOriginsSync(sel); exportAndMaybeClose(fmt, closeAfter, p); } catch (e) { console.warn('[sch] exportClick', e); state.exportInFlight = false; } };
   document.getElementById('btn-save-close').addEventListener('click', () => syncExportClick('TXT', true));
   document.getElementById('btn-save-txt').addEventListener('click', () => syncExportClick('TXT', false));
   document.getElementById('btn-save-md').addEventListener('click', () => syncExportClick('MD', false));
@@ -811,7 +862,7 @@ function bindEvents() {
   document.getElementById('btn-page-useful').addEventListener('click', () => { if (!state.activeItem) return; cancelConfirmBar(); const u = normalizeUrl(state.activeItem.url); if (state.settings.page_overrides[u]?.status === 'informative') delete state.settings.page_overrides[u]; else state.settings.page_overrides[u] = { status: 'informative' }; saveSettings(); openNeonSideline(state.activeItem); renderCollection(); });
   document.getElementById('btn-page-skip').addEventListener('click', () => { if (!state.activeItem) return; cancelConfirmBar(); const u = normalizeUrl(state.activeItem.url); if (state.settings.page_overrides[u]?.status === 'skip') delete state.settings.page_overrides[u]; else state.settings.page_overrides[u] = { status: 'skip' }; saveSettings(); openNeonSideline(state.activeItem); renderCollection(); });
   document.getElementById('btn-include-in-doc').addEventListener('click', async () => { if (!state.activeItem) return; const targetItem = state.activeItem; const p = targetItem.type === 'TAB' ? requestOriginsSync([targetItem]) : Promise.resolve(false); const clickTok = sidelineGuard.next(state.activePage + ':' + state.source + ':' + targetItem.id); state.settings.page_doc_includes = togglePageDocInclude(state.settings.page_doc_includes, targetItem.url, shouldIncludeSummaryInDoc(targetItem), 1000); saveSettings(); renderCollection(); await p; if (!sidelineGuard.isCurrent(clickTok, state.activePage + ':' + state.source + ':' + (state.activeItem && state.activeItem.id))) return; openNeonSideline(targetItem, clickTok); });
-  document.getElementById('btn-cal-ics').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); downloadBlob(buildICS([{ uid: 'item-' + Date.now() + '@harvester', start, end, summary: 'Read: ' + state.activeItem.title, description: 'Source: ' + state.activeItem.url, url: state.activeItem.url }]), 'reminder-' + getHostname(state.activeItem.url) + '.ics', 'text/calendar;charset=utf-8'); });
+  document.getElementById('btn-cal-ics').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); downloadBlob(buildICS([{ start, end, summary: 'Read: ' + state.activeItem.title, description: 'Source: ' + state.activeItem.url, url: state.activeItem.url }]), 'reminder-' + getHostname(state.activeItem.url) + '.ics', 'text/calendar;charset=utf-8'); });
   document.getElementById('btn-cal-google').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); window.open(buildGoogleCalUrl({ title: state.activeItem.title, url: state.activeItem.url, start, end }), '_blank', 'noopener'); });
   document.getElementById('btn-cal-outlook').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); window.open(buildOutlookCalUrl({ title: state.activeItem.title, url: state.activeItem.url, start, end }), '_blank', 'noopener'); });
   document.getElementById('btn-cal-yahoo').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); window.open(buildYahooCalUrl({ title: state.activeItem.title, url: state.activeItem.url, start, end }), '_blank', 'noopener'); });
