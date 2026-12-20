@@ -135,17 +135,30 @@ function formatTxt(entries) {
   return blocks.join('\n\n') + '\n';
 }
 
+function mdEscapeTitle(title) {
+  return String(title ?? '').replace(/\r?\n+/g, ' ').replace(/\\/g, '\\\\').replace(/\[/g, '\\[').replace(/\]/g, '\\]');
+}
+
+function mdUnescapeTitle(str) {
+  return String(str ?? '').replace(/\\([\\\[\]\*])/g, '$1');
+}
+
+function mdEncodeUrl(url) {
+  return String(url ?? '').trim().replace(/%(28|29)/gi, '%25$1').replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/ /g, '%20');
+}
+
+function mdDecodeUrl(url) {
+  return String(url ?? '').trim().replace(/%28/gi, '(').replace(/%29/gi, ')').replace(/%25(28|29)/gi, '%$1');
+}
+
 function formatMd(entries, date) {
-  // NOTE: No escaping yet (that is Step 5 / R3).
   const d = (typeof date === 'string' && date.trim())
     ? date.trim()
     : (date instanceof Date && !isNaN(date.getTime()))
       ? date.toISOString().slice(0, 10)
       : new Date().toISOString().slice(0, 10);
   const lines = ['# Saved Research Collection (' + d + ')', ''];
-  if (!Array.isArray(entries) || entries.length === 0) {
-    return lines.join('\n');
-  }
+  if (!Array.isArray(entries) || entries.length === 0) return lines.join('\n');
   const groups = new Map();
   for (let i = 0; i < entries.length; i++) {
     const item = entries[i];
@@ -155,17 +168,49 @@ function formatMd(entries, date) {
     groups.get(host).push(item);
   }
   for (const pair of groups.entries()) {
-    const host = pair[0];
-    const list = pair[1];
+    const host = pair[0], list = pair[1];
     lines.push('## ' + host + ' (' + list.length + ' pages)');
     for (let j = 0; j < list.length; j++) {
       const it = list[j];
       const title = it.title != null ? String(it.title) : String(it.url);
-      lines.push('- **[' + title + '](' + it.url + ')**');
+      lines.push('- **[' + mdEscapeTitle(title) + '](' + mdEncodeUrl(it.url) + ')**');
+      if (it.overview) lines.push('  > *Overview:* ' + String(it.overview).replace(/\r?\n+/g, ' '));
+      if (it.keyNote) lines.push('  > *Key Notes:* ' + String(it.keyNote).replace(/\r?\n+/g, ' '));
     }
     lines.push('');
   }
   return lines.join('\n');
+}
+
+function parseSavedContent(text) {
+  const src = String(text ?? ''), out = [];
+  const numRx = /^\s*\d+\.\s*TITLE:\s*(.*?)\r?\n\s*URL:\s*(\S+)/gim;
+  let m, foundTxt = false;
+  while ((m = numRx.exec(src)) !== null) { foundTxt = true; out.push({ title: m[1].trim(), url: m[2].trim() }); }
+  if (foundTxt) return out;
+  for (const rawLine of src.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('>') || trimmed.startsWith('#')) continue;
+    let s = trimmed.replace(/^(?:[-*+]|\d+\.)\s+/, '').trim();
+    if (s.startsWith('**') && s.endsWith('**') && s.length > 4) s = s.slice(2, -2).trim();
+    if (s.startsWith('[') && s.endsWith(')')) {
+      let splitAt = -1;
+      for (let i = 1; i < s.length - 8; i++) {
+        if (s[i] === ']' && s[i + 1] === '(' && /^https?:\/\//i.test(s.slice(i + 2))) {
+          let bs = 0;
+          for (let k = i - 1; k >= 0 && s[k] === '\\'; k--) bs++;
+          if (bs % 2 === 0) splitAt = i;
+        }
+      }
+      if (splitAt !== -1) {
+        const rawTitle = mdUnescapeTitle(s.slice(1, splitAt)), rawUrl = mdDecodeUrl(s.slice(splitAt + 2, -1));
+        out.push({ title: rawTitle || rawUrl, url: rawUrl }); continue;
+      }
+    }
+    const uMatch = trimmed.match(/(https?:\/\/\S+)/i);
+    if (uMatch) { const url = uMatch[1]; out.push({ title: trimmed.replace(url, '').trim() || url, url }); }
+  }
+  return out;
 }
 
   return {
@@ -178,6 +223,9 @@ function formatMd(entries, date) {
     buildICS,
     escapeHTML,
     formatTxt,
-    formatMd
+    formatMd,
+    mdEscapeTitle,
+    mdEncodeUrl,
+    parseSavedContent
   };
 });

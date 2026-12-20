@@ -86,5 +86,21 @@
     "T9b": "PASS",
     "T10": "PASS",
     "T11": "PASS"
+  },
+  "step5": {
+    "T1": "PASS",
+    "T2": "PASS",
+    "T3": "PASS",
+    "T4": "PASS",
+    "T4b": "PASS",
+    "T5": "FAIL",
+    "T6-denied": "FAIL",
+    "T6-granted": "PASS",
+    "T7": "PASS",
+    "T8": "PASS",
+    "T9": "PASS",
+    "T9b": "PASS",
+    "T10": "PASS",
+    "T11": "PASS"
   }
 }

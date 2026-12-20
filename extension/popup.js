@@ -7,7 +7,8 @@ const {
   buildICS,
   escapeHTML,
   formatTxt,
-  formatMd
+  formatMd,
+  parseSavedContent
 } = SCHLib;
 
 const STORAGE_KEY = 'sch_studio_registry_v4';
@@ -488,33 +489,19 @@ async function formatTxtWithContext(list) {
 }
 
 async function formatMdWithContext(list) {
-  const d = new Date().toISOString().split('T')[0];
-  const byHost = new Map();
+  const enriched = [];
   for (const it of list) {
-    const h = getHostname(it.url);
-    if (!byHost.has(h)) byHost.set(h, []);
-    byHost.get(h).push(it);
-  }
-
-  const lines = [`# Saved Research Collection (${d})`, ''];
-  for (const [host, group] of byHost.entries()) {
-    lines.push(`## ${host} (${group.length} pages)`);
-    for (const it of group) {
-      const incSummary = shouldIncludeSummaryInDoc(it);
-      lines.push(`- **[${it.title}](${it.url})**`);
-      if (incSummary) {
-        const scraped = await ensureScraped(it);
-        if (scraped) {
-          if (scraped.description) lines.push(`  > *Overview:* ${scraped.description}`);
-          if (scraped.paragraphs && scraped.paragraphs.length > 0) {
-            lines.push(`  > *Key Notes:* ${scraped.paragraphs[0]}`);
-          }
-        }
+    const entry = { title: it.title, url: it.url };
+    if (shouldIncludeSummaryInDoc(it)) {
+      const scraped = await ensureScraped(it);
+      if (scraped) {
+        if (scraped.description) entry.overview = scraped.description;
+        if (scraped.paragraphs && scraped.paragraphs.length > 0) entry.keyNote = scraped.paragraphs[0];
       }
     }
-    lines.push('');
+    enriched.push(entry);
   }
-  return lines.join('\n');
+  return formatMd(enriched);
 }
 
 async function removeBrowserItems(list) {
@@ -548,25 +535,7 @@ async function handleStudioUpload(fileList) {
   const raw = [];
   for (const file of fileList) {
     const text = await file.text();
-    const numRx = /\d+\.\s*TITLE:\s*(.*?)\r?\n\s*URL:\s*(\S+)/gi;
-    let m;
-    let found = false;
-    while ((m = numRx.exec(text)) !== null) {
-      found = true;
-      raw.push({ title: m[1].trim(), url: m[2].trim(), file: file.name });
-    }
-    if (!found) {
-      for (const rLine of text.split(/\r?\n/)) {
-        const line = rLine.trim();
-        if (!line) continue;
-        const uMatch = line.match(/(https?:\/\/[^\s\)]+)/i);
-        if (uMatch) {
-          const url = uMatch[1];
-          const title = line.replace(url, '').replace(/[\[\]#*\-]/g, '').trim() || url;
-          raw.push({ title, url, file: file.name });
-        }
-      }
-    }
+    for (const entry of parseSavedContent(text)) raw.push({ title: entry.title, url: entry.url, file: file.name });
   }
 
   state.uploadedRawEntries = raw;
