@@ -1,3 +1,28 @@
+const {
+  getHostname,
+  normalizeUrl,
+  normalizeTitle,
+  migrateSettings,
+  formatICSDate,
+  buildICS,
+  escapeHTML,
+  formatTxt,
+  formatMd,
+  parseSavedContent,
+  toOriginPattern,
+  collectNeededOrigins,
+  createRequestGuard,
+  computeCalWindow,
+  buildGoogleCalUrl,
+  buildOutlookCalUrl,
+  buildYahooCalUrl,
+  togglePageDocInclude,
+  matchesSearchQuery,
+  countWords,
+  isCurrentWindowActive,
+  pruneRestoredSelection
+} = SCHLib;
+
 const STORAGE_KEY = 'sch_studio_registry_v4';
 
 const state = {
@@ -16,44 +41,220 @@ const state = {
   activeItem: null,
   lockedItemId: null,
   scrapeCache: new Map(),
+  heldOrigins: new Set(),
+  exportInFlight: false,
+  pendingPermChecked: false,
   uploadedRawEntries: [],
   deduplicatedEntries: [],
   settings: {
+    schema_version: 2,
     domain_preferences: {},
     page_overrides: {},
     hide_skipped: false,
-    director_endpoint: '/api/director',
-    vector_endpoint: '/api/vector-search'
+    include_doc_summaries: true,
+    page_doc_includes: {}
   }
 };
+
+const SESSION_KEY = 'sch_ui_session_v1';
+const sidelineGuard = createRequestGuard();
+const loadSourceGuard = createRequestGuard();
+
+async function saveSessionState() {
+  if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.session) return;
+  try {
+    await chrome.storage.session.set({
+      [SESSION_KEY]: { activePage: state.activePage, source: state.source, searchQuery: state.searchQuery, viewMode: state.viewMode, filterOnlyMatches: state.filterOnlyMatches, highlightMatches: state.highlightMatches }
+    });
+  } catch (e) { console.warn('[sch] session:save', e); }
+}
+
+async function loadSessionState() {
+  if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.session) return 'TABS';
+  try {
+    const res = await chrome.storage.session.get([SESSION_KEY]);
+    const s = res && res[SESSION_KEY];
+    if (!s || typeof s !== 'object') return 'TABS';
+    if (typeof s.searchQuery === 'string') { state.searchQuery = s.searchQuery; const sb = document.getElementById('search-box'); if (sb) sb.value = s.searchQuery; }
+    if (s.viewMode === 'FLAT' || s.viewMode === 'GROUPED') { state.viewMode = s.viewMode; const vb = document.getElementById('btn-view-mode'); if (vb) vb.textContent = state.viewMode === 'GROUPED' ? 'By Website' : 'Flat List'; }
+    state.highlightMatches = Boolean(s.highlightMatches);
+    if (s.activePage === 'STUDIO' || s.activePage === 'COLLECTION') switchPage(s.activePage);
+    const src = (s.source === 'BOOKMARKS' || s.source === 'READING') ? s.source : 'TABS';
+    const srcMap = [['src-tabs', 'TABS'], ['src-bookmarks', 'BOOKMARKS'], ['src-reading', 'READING']];
+    for (const [id, code] of srcMap) document.getElementById(id)?.classList.toggle('active-pill', code === src);
+    return src;
+  } catch (e) { console.warn('[sch] session:load', e); return 'TABS'; }
+}
+
+async function getCurrentWindowId() {
+  if (chrome?.windows?.getCurrent) {
+    try { const w = await chrome.windows.getCurrent(); if (w && typeof w.id === 'number') return w.id; } catch (_) {}
+  }
+  if (chrome?.tabs?.query) {
+    try { const act = await chrome.tabs.query({ active: true, currentWindow: true }); if (act && act[0] && typeof act[0].windowId === 'number') return act[0].windowId; } catch (_) {}
+  }
+  return null;
+}
+
+function clearPendingPermMarker() {
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session && typeof chrome.storage.session.remove === 'function') {
+    try {
+      const rp = chrome.storage.session.remove('sch_pending_perm');
+      if (rp && typeof rp.catch === 'function') rp.catch(e => console.warn('[sch] pendingPerm:remove', e));
+    } catch (e) { console.warn('[sch] pendingPerm:remove', e); }
+  }
+}
+
+async function restorePendingPermSelection(reqTok, src) {
+  if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.session || typeof chrome.storage.session.get !== 'function') return;
+  let marker = null;
+  try {
+    const res = await chrome.storage.session.get('sch_pending_perm');
+    marker = res && res.sch_pending_perm ? res.sch_pending_perm : null;
+  } catch (e) { console.warn('[sch] pendingPerm:get', e); return; }
+  if (!marker) return;
+  clearPendingPermMarker();
+  if (!loadSourceGuard.isCurrent(reqTok, src)) return;
+  const restored = pruneRestoredSelection(marker.ids, state.items, state.source, marker.source, marker.ts, Date.now(), 120000);
+  if (restored.length) { state.selectedIds = new Set(restored); renderCollection(); }
+}
+
+function requestOriginsSync(candidates) {
+  const origins = collectNeededOrigins(candidates, state.heldOrigins);
+  if (!origins.length || typeof chrome === 'undefined' || !chrome.permissions || typeof chrome.permissions.request !== 'function') return Promise.resolve(false);
+  if (chrome.storage && chrome.storage.session && typeof chrome.storage.session.set === 'function') {
+    try {
+      const sp = chrome.storage.session.set({ sch_pending_perm: { ts: Date.now(), source: state.source, ids: [...state.selectedIds].slice(0, 2000) } });
+      if (sp && typeof sp.catch === 'function') sp.catch(e => console.warn('[sch] pendingPerm:set', e));
+    } catch (e) { console.warn('[sch] pendingPerm:set', e); }
+  }
+  try {
+    return chrome.permissions.request({ origins }).then(granted => {
+      clearPendingPermMarker();
+      if (granted) for (const o of origins) state.heldOrigins.add(o);
+      return Boolean(granted);
+    }).catch(e => { clearPendingPermMarker(); console.warn('[sch] permissions:request', e); return false; });
+  } catch (e) { clearPendingPermMarker(); console.warn('[sch] permissions:request-sync', e); return Promise.resolve(false); }
+}
 
 document.addEventListener('DOMContentLoaded', async () => {
   await loadSettings();
   bindEvents();
-  await loadSource('TABS');
+  const initialSrc = await loadSessionState();
+  await loadSource(initialSrc);
 });
 
 async function loadSettings() {
+  const REG_KEY = 'sch_studio_registry_v4';
+  const BACKUP_KEY = 'sch_studio_registry_v4_backup_pre_v2';
+
+  let lsObj = null;
+  let localHasBackup = false;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) Object.assign(state.settings, JSON.parse(raw));
-    if (chrome?.storage?.local) {
-      const s = await chrome.storage.local.get([STORAGE_KEY]);
-      if (s && s[STORAGE_KEY]) Object.assign(state.settings, s[STORAGE_KEY]);
+    if (typeof localStorage !== 'undefined') {
+      localHasBackup = localStorage.getItem(BACKUP_KEY) !== null;
+      const raw = localStorage.getItem(REG_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) lsObj = parsed;
+      }
     }
-  } catch (e) { console.warn(e); }
+  } catch (e) {
+    console.warn('[sch] loadSettings:localStorage.get', e);
+  }
+
+  let chromeObj = null;
+  let chromeHasBackup = false;
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+    try {
+      const res = await chrome.storage.local.get([REG_KEY, BACKUP_KEY]);
+      if (res && res[BACKUP_KEY] !== undefined) chromeHasBackup = true;
+      if (res && res[REG_KEY] && typeof res[REG_KEY] === 'object' && !Array.isArray(res[REG_KEY])) {
+        chromeObj = res[REG_KEY];
+      }
+    } catch (e) {
+      console.warn('[sch] loadSettings:chrome.storage.get', e);
+    }
+  }
+
+  if (!lsObj && !chromeObj) {
+    const fresh = migrateSettings(state.settings);
+    state.settings = fresh.settings;
+    await saveSettings();
+    return state.settings;
+  }
+
+  let mergedOld;
+  if (lsObj && chromeObj) {
+    mergedOld = Object.assign({}, lsObj, chromeObj);
+    if (lsObj.domain_preferences || chromeObj.domain_preferences) {
+      mergedOld.domain_preferences = Object.assign({}, lsObj.domain_preferences || {}, chromeObj.domain_preferences || {});
+    }
+    if (lsObj.page_overrides || chromeObj.page_overrides) {
+      mergedOld.page_overrides = Object.assign({}, lsObj.page_overrides || {}, chromeObj.page_overrides || {});
+    }
+  } else {
+    mergedOld = lsObj || chromeObj;
+  }
+
+  const mig = migrateSettings(mergedOld);
+  if (mig.changed || mergedOld.schema_version !== 2) {
+    const snapshot = JSON.parse(JSON.stringify(mergedOld));
+    if (!localHasBackup && typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(BACKUP_KEY, JSON.stringify(snapshot));
+      } catch (e) {
+        console.warn('[sch] loadSettings:backup-local', e);
+        state.settings = Object.assign({}, state.settings, snapshot);
+        if (!('schema_version' in snapshot)) delete state.settings.schema_version;
+        applyTopUI();
+        return state.settings;
+      }
+    }
+    if (!chromeHasBackup && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      try {
+        await chrome.storage.local.set({ [BACKUP_KEY]: snapshot });
+      } catch (e) {
+        console.warn('[sch] loadSettings:backup-chrome', e);
+        state.settings = Object.assign({}, state.settings, snapshot);
+        if (!('schema_version' in snapshot)) delete state.settings.schema_version;
+        applyTopUI();
+        return state.settings;
+      }
+    }
+    state.settings = Object.assign({}, state.settings, mig.settings);
+    delete state.settings.director_endpoint; delete state.settings.vector_endpoint;
+    await saveSettings();
+    return state.settings;
+  }
+
+  state.settings = Object.assign({}, state.settings, mig.settings);
+  delete state.settings.director_endpoint; delete state.settings.vector_endpoint;
   applyTopUI();
+  return state.settings;
 }
 
 async function saveSettings() {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state.settings));
-    if (chrome?.storage?.local) await chrome.storage.local.set({ [STORAGE_KEY]: state.settings });
-  } catch (e) { console.warn(e); }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.settings));
+    }
+  } catch (e) {
+    console.warn('[sch] saveSettings:localStorage.set', e);
+  }
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      await chrome.storage.local.set({ [STORAGE_KEY]: state.settings });
+    }
+  } catch (e) {
+    console.warn('[sch] saveSettings:chrome.storage.set', e);
+  }
   applyTopUI();
 }
 
 function applyTopUI() {
+  state.includeDocSummaries = state.settings.include_doc_summaries !== false;
+  state.pageDocIncludes = state.settings.page_doc_includes || {};
   const hideBtn = document.getElementById('btn-hide-skipped');
   if (hideBtn) hideBtn.classList.toggle('active-red', Boolean(state.settings.hide_skipped));
   const docToggleBtn = document.getElementById('btn-toggle-doc-summary');
@@ -61,26 +262,6 @@ function applyTopUI() {
     docToggleBtn.classList.toggle('active-green', state.includeDocSummaries);
     docToggleBtn.textContent = state.includeDocSummaries ? '+ Doc Summaries: ON' : '+ Doc Summaries: OFF';
   }
-}
-
-function getHostname(url) {
-  try { return new URL(url).hostname.replace(/^www\./i, '') || 'local.page'; } catch { return 'local.page'; }
-}
-
-function normalizeUrl(url) {
-  if (!url) return '';
-  return String(url).trim().toLowerCase().split('#')[0].replace(/\/$/, '');
-}
-
-function normalizeTitle(title) {
-  if (!title) return '';
-  return String(title).trim().toLowerCase().replace(/\s+/g, ' ');
-}
-
-function windowSignature(title, url) {
-  const t = normalizeTitle(title);
-  const u = normalizeUrl(url);
-  return `${getHostname(url)}::${t.slice(0, 24)}::${u.length > 32 ? u.slice(-32) : u}`;
 }
 
 function getEffectiveRule(item) {
@@ -93,11 +274,20 @@ function getEffectiveRule(item) {
 
 function shouldIncludeSummaryInDoc(item) {
   const u = normalizeUrl(item.url);
-  if (state.pageDocIncludes[u] !== undefined) return state.pageDocIncludes[u];
-  return state.includeDocSummaries;
+  const map = state.settings.page_doc_includes || {};
+  if (Object.prototype.hasOwnProperty.call(map, u)) return Boolean(map[u]);
+  if (getEffectiveRule(item).status === 'skip') return false;
+  return state.settings.include_doc_summaries !== false;
+}
+
+function getCalWindow() {
+  const raw = document.getElementById('cal-offset')?.value;
+  return computeCalWindow(Number(raw || 60));
 }
 
 function switchPage(pageName) {
+  cancelConfirmBar();
+  sidelineGuard.invalidate();
   state.activePage = pageName;
   document.getElementById('page-collection').classList.toggle('hidden', pageName !== 'COLLECTION');
   document.getElementById('page-studio').classList.toggle('hidden', pageName !== 'STUDIO');
@@ -106,30 +296,56 @@ function switchPage(pageName) {
 }
 
 async function loadSource(src) {
+  const reqTok = loadSourceGuard.next(src);
+  cancelConfirmBar();
+  sidelineGuard.invalidate();
   state.source = src;
   state.selectedIds.clear();
   state.filterOnlyMatches = false;
   state.items = [];
 
   if (src === 'TABS' && chrome?.tabs) {
-    const tabs = await chrome.tabs.query({ currentWindow: true });
+    const curWinId = await getCurrentWindowId();
+    if (!loadSourceGuard.isCurrent(reqTok, src)) return;
+    let tabs = await chrome.tabs.query({ currentWindow: true });
+    if (!loadSourceGuard.isCurrent(reqTok, src)) return;
+    if (!tabs.some(t => t.url && /^https?:\/\//i.test(t.url))) {
+      tabs = await chrome.tabs.query({});
+      if (!loadSourceGuard.isCurrent(reqTok, src)) return;
+    }
     state.items = tabs.filter(t => t.url && /^https?:\/\//i.test(t.url)).map(t => ({
-      id: `tab-${t.id}`, rawId: t.id, title: t.title || t.url, url: t.url, type: 'TAB'
+      id: 'tab-' + t.id, rawId: t.id, title: t.title || t.url, url: t.url, type: 'TAB', active: isCurrentWindowActive(t, curWinId)
     }));
+    if (chrome?.permissions?.contains) {
+      for (const pat of collectNeededOrigins(state.items, [])) {
+        try {
+          const has = await chrome.permissions.contains({ origins: [pat] });
+          if (!loadSourceGuard.isCurrent(reqTok, src)) return;
+          if (has) state.heldOrigins.add(pat);
+        } catch (e) { console.warn('[sch] permissions:contains', e); }
+      }
+    }
   } else if (src === 'BOOKMARKS' && chrome?.bookmarks) {
     const tree = await chrome.bookmarks.getTree();
+    if (!loadSourceGuard.isCurrent(reqTok, src)) return;
     const walk = nodes => {
       for (const n of nodes) {
-        if (n.url && /^https?:\/\//i.test(n.url)) state.items.push({ id: `bm-${n.id}`, rawId: n.id, title: n.title || n.url, url: n.url, type: 'BOOKMARK' });
+        if (n.url && /^https?:\/\//i.test(n.url)) state.items.push({ id: 'bm-' + n.id, rawId: n.id, title: n.title || n.url, url: n.url, type: 'BOOKMARK', active: false });
         if (n.children) walk(n.children);
       }
     };
     walk(tree);
   } else if (src === 'READING' && chrome?.readingList) {
     const list = await chrome.readingList.query({});
-    state.items = list.map((e, i) => ({ id: `rl-${i}`, rawId: e.url, title: e.title || e.url, url: e.url, type: 'READING' }));
+    if (!loadSourceGuard.isCurrent(reqTok, src)) return;
+    state.items = list.map((e, i) => ({ id: 'rl-' + i, rawId: e.url, title: e.title || e.url, url: e.url, type: 'READING', active: false }));
   }
+  if (!loadSourceGuard.isCurrent(reqTok, src)) return;
   renderCollection();
+  if (!state.pendingPermChecked) {
+    state.pendingPermChecked = true;
+    await restorePendingPermSelection(reqTok, src);
+  }
 }
 
 function getVisibleItems() {
@@ -137,14 +353,14 @@ function getVisibleItems() {
   const seenSigs = new Set();
   const out = [];
   for (const item of state.items) {
-    const sig = windowSignature(item.title, item.url);
+    const sig = (normalizeUrl(item.url) || Symbol());
     if (seenSigs.has(sig)) continue;
     seenSigs.add(sig);
 
     const rule = getEffectiveRule(item);
     if (state.settings.hide_skipped && rule.status === 'skip') continue;
     if (state.filterOnlyMatches && !state.matchedIds.has(item.id)) continue;
-    if (q && !(item.title || '').toLowerCase().includes(q) && !getHostname(item.url).toLowerCase().includes(q)) continue;
+    if (q && !matchesSearchQuery(item, q)) continue;
     out.push(item);
   }
   return out;
@@ -164,7 +380,16 @@ function renderCollection() {
 
   document.getElementById('stat-hosts').textContent = `${byHost.size} sites`;
   document.getElementById('stat-items').textContent = `${visible.length} pages`;
-  document.getElementById('selected-counter').textContent = `${state.selectedIds.size} of ${visible.length} selected`;
+  const visibleIds = new Set(visible.map(i => i.id)), seenAllUrls = new Set();
+  let hiddenSelected = 0;
+  for (const item of state.items) {
+    const nu = normalizeUrl(item.url);
+    if (seenAllUrls.has(nu)) continue;
+    seenAllUrls.add(nu);
+    if (state.selectedIds.has(item.id) && !visibleIds.has(item.id)) hiddenSelected++;
+  }
+  const visibleSelected = visible.filter(i => state.selectedIds.has(i.id)).length;
+  document.getElementById('selected-counter').textContent = visibleSelected + ' selected (' + hiddenSelected + ' hidden)';
 
   const masterChk = document.getElementById('chk-select-all');
   if (masterChk) masterChk.checked = visible.length > 0 && visible.every(i => state.selectedIds.has(i.id));
@@ -236,6 +461,7 @@ function createWebRow(item) {
 
   row.querySelector('.row-chk').addEventListener('click', e => {
     e.stopPropagation();
+    cancelConfirmBar();
     if (e.target.checked) state.selectedIds.add(item.id);
     else state.selectedIds.delete(item.id);
     renderCollection();
@@ -245,24 +471,35 @@ function createWebRow(item) {
     if (!state.lockedItemId) openNeonSideline(item);
   });
 
-  row.addEventListener('click', () => {
+  row.addEventListener('click', async () => {
+    const permP = item.type === 'TAB' ? requestOriginsSync([item]) : Promise.resolve(false);
+    const ctxKey = state.activePage + ':' + state.source + ':' + item.id;
+    const clickTok = sidelineGuard.next(ctxKey);
+    state.activeItem = item;
     state.lockedItemId = state.lockedItemId === item.id ? null : item.id;
     renderCollection();
-    openNeonSideline(item);
+    await permP;
+    if (!sidelineGuard.isCurrent(clickTok, state.activePage + ':' + state.source + ':' + (state.activeItem && state.activeItem.id))) return;
+    openNeonSideline(item, clickTok);
   });
 
   return row;
 }
 
-async function openNeonSideline(item) {
+async function openNeonSideline(item, preToken) {
   state.activeItem = item;
   const host = getHostname(item.url);
   const rule = getEffectiveRule(item);
   const inDoc = shouldIncludeSummaryInDoc(item);
 
   document.getElementById('neon-sideline').classList.remove('hidden');
-  document.getElementById('side-domain').textContent = `${host} • ${rule.status === 'skip' ? 'SKIP' : 'USEFUL'}`;
-  document.getElementById('side-domain').style.color = rule.status === 'skip' ? 'var(--neon-red)' : 'var(--neon-green)';
+  const statusLabel = rule.status === 'skip' ? 'SKIP' : (rule.status === 'informative' ? 'USEFUL' : 'UNRATED');
+  const statusColor = rule.status === 'skip' ? 'var(--neon-red)' : (rule.status === 'informative' ? 'var(--neon-green)' : 'var(--fg-muted)');
+  document.getElementById('side-domain').textContent = host + ' • ' + statusLabel;
+  document.getElementById('side-domain').style.color = statusColor;
+  const pageOv = state.settings.page_overrides[normalizeUrl(item.url)]?.status || null;
+  document.getElementById('btn-page-useful').classList.toggle('useful-on', pageOv === 'informative');
+  document.getElementById('btn-page-skip').classList.toggle('skip-on', pageOv === 'skip');
   document.getElementById('side-title').textContent = item.title;
 
   const urlEl = document.getElementById('side-url');
@@ -277,7 +514,7 @@ async function openNeonSideline(item) {
   const wordsEl = document.getElementById('side-words');
   renderSidelineLinks(item.title, host);
 
-  if (rule.status === 'skip' && !state.pageDocIncludes[normalizeUrl(item.url)]) {
+  if (rule.status === 'skip' && !(state.settings.page_doc_includes && state.settings.page_doc_includes[normalizeUrl(item.url)])) {
     summaryEl.className = 'sideline-summary skipped-box';
     summaryEl.innerHTML = `Skipped domain (Title &amp; URL only). Click <strong>✔ In Doc</strong> to force extract and include in exported documents.`;
     wordsEl.textContent = 'SKIPPED';
@@ -289,38 +526,69 @@ async function openNeonSideline(item) {
   wordsEl.style.color = 'var(--neon-green)';
   summaryEl.textContent = 'Extracting page context...';
 
+  const ctxKey = state.activePage + ':' + state.source + ':' + item.id;
+  const reqTok = preToken || sidelineGuard.next(ctxKey);
   let scraped = state.scrapeCache.get(item.id);
   if (!scraped && item.type === 'TAB' && typeof item.rawId === 'number') {
     scraped = await scrapeTab(item.rawId);
-    if (scraped) state.scrapeCache.set(item.id, scraped);
+    if (scraped && scraped.scraped) state.scrapeCache.set(item.id, scraped);
+  }
+  if (!sidelineGuard.isCurrent(reqTok, state.activePage + ':' + state.source + ':' + (state.activeItem && state.activeItem.id))) return;
+
+  if (scraped && scraped.denied) {
+    summaryEl.className = 'sideline-summary skipped-box';
+    wordsEl.textContent = 'NOT SCRAPED';
+    wordsEl.style.color = 'var(--neon-red)';
+    summaryEl.textContent = 'Not scraped: ' + (scraped.reason || 'Host permission not granted.');
+    return;
   }
 
   if (!scraped || (!scraped.description && (!scraped.paragraphs || !scraped.paragraphs.length))) {
     wordsEl.textContent = 'META';
-    summaryEl.innerHTML = `<strong>${escapeHTML(item.title)}</strong><br><span style="color:var(--fg-muted);">Address: ${escapeHTML(item.url)}</span>`;
+    summaryEl.innerHTML = '<strong>' + escapeHTML(item.title) + '</strong><br><span style="color:var(--fg-muted);">Address: ' + escapeHTML(item.url) + '</span>';
     return;
   }
 
-  wordsEl.textContent = `${scraped.wordCount || 0} words`;
+  wordsEl.textContent = (scraped.wordCount || 0) + ' words';
   const lines = [];
-  if (scraped.description) lines.push(`<strong>Overview:</strong> ${escapeHTML(scraped.description)}`);
+  if (scraped.description) lines.push('<strong>Overview:</strong> ' + escapeHTML(scraped.description));
   for (const p of (scraped.paragraphs || []).slice(0, 3)) lines.push(escapeHTML(p));
   summaryEl.innerHTML = lines.join('<br><br>');
 }
 
 async function scrapeTab(tabId) {
   try {
+    let tabInfo = null;
+    if (chrome?.tabs?.get) { try { tabInfo = await chrome.tabs.get(tabId); } catch (_) {} }
+    if (!tabInfo && chrome?.tabs?.query) {
+      const all = await chrome.tabs.query({});
+      tabInfo = all.find(t => t.id === tabId) || null;
+    }
+    const curWinId = await getCurrentWindowId();
+    if (tabInfo && !isCurrentWindowActive(tabInfo, curWinId)) {
+      const pat = toOriginPattern(tabInfo.url);
+      if (!pat) return { scraped: false, denied: true, reason: 'Unsupported URL scheme.' };
+      if (chrome?.permissions?.contains) {
+        const hasPerm = await chrome.permissions.contains({ origins: [pat] });
+        if (!hasPerm) return { scraped: false, denied: true, reason: 'Host permission not granted for ' + pat };
+        state.heldOrigins.add(pat);
+      }
+    }
     const res = await chrome.scripting.executeScript({
       target: { tabId },
       func: () => {
         const description = document.querySelector('meta[name="description"]')?.content || document.querySelector('meta[property="og:description"]')?.content || '';
         const paragraphs = Array.from(document.querySelectorAll('article p, main p, p')).map(p => p.innerText.replace(/\s+/g, ' ').trim()).filter(t => t.length > 40).slice(0, 4);
-        const wordCount = document.body ? document.body.innerText.trim().split(/\s+/).length : 0;
+        const bodyTxt = document.body ? (document.body.innerText || '').trim() : '';
+        const wordCount = bodyTxt ? bodyTxt.split(/\s+/).length : 0;
         return { description, paragraphs, wordCount };
       }
     });
-    return res && res[0] ? res[0].result : null;
-  } catch { return null; }
+    const out = res && res[0] ? res[0].result : null;
+    return out ? Object.assign({ scraped: true, denied: false }, out) : { scraped: false, denied: true, reason: 'Empty script result.' };
+  } catch (e) {
+    return { scraped: false, denied: true, reason: 'Host permission not granted or page restricted.' };
+  }
 }
 
 function renderSidelineLinks(title, host) {
@@ -348,13 +616,31 @@ function renderSidelineLinks(title, host) {
   }
 }
 
-function getSelectedList() { return state.items.filter(i => state.selectedIds.has(i.id)); }
+function getSelectedList() { return getVisibleItems().filter(i => state.selectedIds.has(i.id)); }
+function getSourceLabel(src) { return src === 'BOOKMARKS' ? 'Bookmarks' : (src === 'READING' ? 'Reading List' : 'Tabs'); }
+function openConfirmBar(message, onConfirm) {
+  state.confirmAction = onConfirm;
+  const bar = document.getElementById('confirm-bar'), msg = document.getElementById('confirm-msg');
+  if (msg) msg.textContent = message;
+  if (bar) bar.hidden = false;
+  const rmBtn = document.getElementById('btn-remove-only'), scBtn = document.getElementById('btn-save-close');
+  if (rmBtn) rmBtn.disabled = true;
+  if (scBtn) scBtn.disabled = true;
+}
+function cancelConfirmBar() {
+  state.confirmAction = null;
+  const bar = document.getElementById('confirm-bar');
+  if (bar) bar.hidden = true;
+  const rmBtn = document.getElementById('btn-remove-only'), scBtn = document.getElementById('btn-save-close');
+  if (rmBtn) rmBtn.disabled = false;
+  if (scBtn) scBtn.disabled = false;
+}
 
 async function ensureScraped(item) {
   let scraped = state.scrapeCache.get(item.id);
   if (!scraped && item.type === 'TAB' && typeof item.rawId === 'number') {
     scraped = await scrapeTab(item.rawId);
-    if (scraped) state.scrapeCache.set(item.id, scraped);
+    if (scraped && scraped.scraped) state.scrapeCache.set(item.id, scraped);
   }
   return scraped;
 }
@@ -362,18 +648,15 @@ async function ensureScraped(item) {
 async function formatTxtWithContext(list) {
   const blocks = [];
   for (let idx = 0; idx < list.length; idx++) {
-    const it = list[idx];
-    const rule = getEffectiveRule(it);
-    const incSummary = shouldIncludeSummaryInDoc(it);
-    let block = `${idx + 1}. TITLE: ${it.title}\n   URL:   ${it.url}\n   STATUS: ${rule.status.toUpperCase()}`;
-
+    const it = list[idx], rule = getEffectiveRule(it), incSummary = shouldIncludeSummaryInDoc(it);
+    let block = (idx + 1) + '. TITLE: ' + it.title + '\n   URL:   ' + it.url + '\n   STATUS: ' + rule.status.toUpperCase();
     if (incSummary) {
       const scraped = await ensureScraped(it);
-      if (scraped) {
-        if (scraped.description) block += `\n   SUMMARY: ${scraped.description}`;
-        if (scraped.paragraphs && scraped.paragraphs.length > 0) {
-          block += `\n   CONTENT NOTES:\n   - ${scraped.paragraphs.slice(0, 2).join('\n   - ')}`;
-        }
+      if (scraped && scraped.denied) {
+        block += '\n   SUMMARY: [Not scraped: ' + (scraped.reason || 'host permission not granted') + ']';
+      } else if (scraped) {
+        if (scraped.description) block += '\n   SUMMARY: ' + scraped.description;
+        if (scraped.paragraphs && scraped.paragraphs.length > 0) block += '\n   CONTENT NOTES:\n   - ' + scraped.paragraphs.slice(0, 2).join('\n   - ');
       }
     }
     blocks.push(block);
@@ -382,33 +665,21 @@ async function formatTxtWithContext(list) {
 }
 
 async function formatMdWithContext(list) {
-  const d = new Date().toISOString().split('T')[0];
-  const byHost = new Map();
+  const enriched = [];
   for (const it of list) {
-    const h = getHostname(it.url);
-    if (!byHost.has(h)) byHost.set(h, []);
-    byHost.get(h).push(it);
-  }
-
-  const lines = [`# Saved Research Collection (${d})`, ''];
-  for (const [host, group] of byHost.entries()) {
-    lines.push(`## ${host} (${group.length} pages)`);
-    for (const it of group) {
-      const incSummary = shouldIncludeSummaryInDoc(it);
-      lines.push(`- **[${it.title}](${it.url})**`);
-      if (incSummary) {
-        const scraped = await ensureScraped(it);
-        if (scraped) {
-          if (scraped.description) lines.push(`  > *Overview:* ${scraped.description}`);
-          if (scraped.paragraphs && scraped.paragraphs.length > 0) {
-            lines.push(`  > *Key Notes:* ${scraped.paragraphs[0]}`);
-          }
-        }
+    const entry = { title: it.title, url: it.url };
+    if (shouldIncludeSummaryInDoc(it)) {
+      const scraped = await ensureScraped(it);
+      if (scraped && scraped.denied) {
+        entry.overview = '[Not scraped: ' + (scraped.reason || 'host permission not granted') + ']';
+      } else if (scraped) {
+        if (scraped.description) entry.overview = scraped.description;
+        if (scraped.paragraphs && scraped.paragraphs.length > 0) entry.keyNote = scraped.paragraphs[0];
       }
     }
-    lines.push('');
+    enriched.push(entry);
   }
-  return lines.join('\n');
+  return formatMd(enriched);
 }
 
 async function removeBrowserItems(list) {
@@ -422,38 +693,26 @@ async function removeBrowserItems(list) {
   }
 }
 
-async function exportAndMaybeClose(fmt, closeAfter) {
-  const sel = getSelectedList();
-  if (!sel.length) {
-    alert("Please select at least one item to export.");
-    return;
+async function exportAndMaybeClose(fmt, closeAfter, permPromise) {
+  try {
+    const sel = getSelectedList();
+    if (!sel.length) return;
+    if (permPromise) await permPromise;
+    const d = new Date().toISOString().split('T')[0];
+    if (fmt === 'TXT') downloadBlob(await formatTxtWithContext(sel), 'saved_tabs_dossier_' + d + '.txt', 'text/plain;charset=utf-8');
+    else downloadBlob(await formatMdWithContext(sel), 'saved_notes_dossier_' + d + '.md', 'text/markdown;charset=utf-8');
+    if (closeAfter) {
+      const itemsToClose = [...sel], srcLabel = getSourceLabel(state.source);
+      openConfirmBar('File saved? Close ' + itemsToClose.length + ' items now? (' + srcLabel + ')', async () => {
+        await removeBrowserItems(itemsToClose);
+        await loadSource(state.source);
+      });
+    }
+  } catch (e) {
+    console.warn('[sch] export', e);
+  } finally {
+    state.exportInFlight = false;
   }
-  const d = new Date().toISOString().split('T')[0];
-  if (fmt === 'TXT') {
-    const content = await formatTxtWithContext(sel);
-    downloadBlob(content, `saved_tabs_dossier_${d}.txt`, 'text/plain;charset=utf-8');
-  } else {
-    const content = await formatMdWithContext(sel);
-    downloadBlob(content, `saved_notes_dossier_${d}.md`, 'text/markdown;charset=utf-8');
-  }
-  if (closeAfter) { await removeBrowserItems(sel); await loadSource(state.source); }
-}
-
-function getCalWindow() {
-  const offsetMin = parseInt(document.getElementById('cal-offset')?.value || '60', 10);
-  const start = new Date(Date.now() + offsetMin * 60000);
-  const end = new Date(start.getTime() + 45 * 60000);
-  return { start, end };
-}
-
-function buildICS(events) {
-  const stamp = formatICSDate(new Date());
-  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Semantic Context Harvester//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH'];
-  for (const ev of events) {
-    lines.push('BEGIN:VEVENT', `UID:${ev.uid}`, `DTSTAMP:${stamp}`, `DTSTART:${formatICSDate(ev.start)}`, `DTEND:${formatICSDate(ev.end)}`, 'DURATION:PT45M', `SUMMARY:${ev.summary.replace(/[,;\\]/g, ' ')}`, `DESCRIPTION:${ev.description.replace(/\r?\n/g, '\\n')}`, `URL:${ev.url}`, 'END:VEVENT');
-  }
-  lines.push('END:VCALENDAR');
-  return lines.join('\r\n');
 }
 
 async function handleStudioUpload(fileList) {
@@ -461,32 +720,14 @@ async function handleStudioUpload(fileList) {
   const raw = [];
   for (const file of fileList) {
     const text = await file.text();
-    const numRx = /\d+\.\s*TITLE:\s*(.*?)\r?\n\s*URL:\s*(\S+)/gi;
-    let m;
-    let found = false;
-    while ((m = numRx.exec(text)) !== null) {
-      found = true;
-      raw.push({ title: m[1].trim(), url: m[2].trim(), file: file.name });
-    }
-    if (!found) {
-      for (const rLine of text.split(/\r?\n/)) {
-        const line = rLine.trim();
-        if (!line) continue;
-        const uMatch = line.match(/(https?:\/\/[^\s\)]+)/i);
-        if (uMatch) {
-          const url = uMatch[1];
-          const title = line.replace(url, '').replace(/[\[\]#*\-]/g, '').trim() || url;
-          raw.push({ title, url, file: file.name });
-        }
-      }
-    }
+    for (const entry of parseSavedContent(text)) raw.push({ title: entry.title, url: entry.url, file: file.name });
   }
 
   state.uploadedRawEntries = raw;
   const groups = new Map();
   const unique = [];
   for (const entry of raw) {
-    const sig = windowSignature(entry.title, entry.url);
+    const sig = (normalizeUrl(entry.url) || Symbol());
     if (!groups.has(sig)) { groups.set(sig, [entry]); unique.push(entry); }
     else groups.get(sig).push(entry);
   }
@@ -554,149 +795,77 @@ async function runSemanticVectorSearch() {
   `).join('');
 }
 
-function formatICSDate(date) { return date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, ''); }
-
 function downloadBlob(content, filename, mimeType) {
   const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url; a.download = filename;
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function bindEvents() {
-  document.getElementById('btn-page-collection').addEventListener('click', () => switchPage('COLLECTION'));
-  document.getElementById('btn-page-studio').addEventListener('click', () => switchPage('STUDIO'));
-  document.getElementById('btn-view-mode').addEventListener('click', e => {
-    state.viewMode = state.viewMode === 'GROUPED' ? 'FLAT' : 'GROUPED';
-    e.currentTarget.textContent = state.viewMode === 'GROUPED' ? 'By Website' : 'Flat List';
-    renderCollection();
-  });
-  document.getElementById('btn-hide-skipped').addEventListener('click', () => {
-    state.settings.hide_skipped = !state.settings.hide_skipped;
-    saveSettings(); renderCollection();
-  });
-
-  document.getElementById('btn-toggle-doc-summary').addEventListener('click', () => {
-    state.includeDocSummaries = !state.includeDocSummaries;
-    applyTopUI();
-    renderCollection();
-  });
-
+  document.getElementById('btn-page-collection').addEventListener('click', () => { switchPage('COLLECTION'); saveSessionState(); });
+  document.getElementById('btn-page-studio').addEventListener('click', () => { switchPage('STUDIO'); saveSessionState(); });
+  document.getElementById('btn-view-mode').addEventListener('click', e => { cancelConfirmBar(); state.viewMode = state.viewMode === 'GROUPED' ? 'FLAT' : 'GROUPED'; e.currentTarget.textContent = state.viewMode === 'GROUPED' ? 'By Website' : 'Flat List'; saveSessionState(); renderCollection(); });
+  document.getElementById('btn-hide-skipped').addEventListener('click', () => { cancelConfirmBar(); state.settings.hide_skipped = !state.settings.hide_skipped; saveSettings(); renderCollection(); });
+  document.getElementById('btn-toggle-doc-summary').addEventListener('click', () => { state.settings.include_doc_summaries = !(state.settings.include_doc_summaries !== false); applyTopUI(); saveSettings(); renderCollection(); });
   const srcMap = [['src-tabs', 'TABS'], ['src-bookmarks', 'BOOKMARKS'], ['src-reading', 'READING']];
-  for (const [id, src] of srcMap) {
-    document.getElementById(id).addEventListener('click', () => {
-      for (const [oid] of srcMap) document.getElementById(oid).classList.toggle('active-pill', oid === id);
-      loadSource(src);
-    });
-  }
-
-  document.getElementById('search-box').addEventListener('input', e => { state.searchQuery = e.target.value; renderCollection(); });
-  document.getElementById('chk-select-all').addEventListener('change', e => {
-    for (const item of getVisibleItems()) {
-      if (e.target.checked) state.selectedIds.add(item.id);
-      else state.selectedIds.delete(item.id);
-    }
-    renderCollection();
-  });
-
-  document.getElementById('btn-save-close').addEventListener('click', () => exportAndMaybeClose('TXT', true));
-  document.getElementById('btn-save-txt').addEventListener('click', () => exportAndMaybeClose('TXT', false));
-  document.getElementById('btn-save-md').addEventListener('click', () => exportAndMaybeClose('MD', false));
+  for (const [id, src] of srcMap) document.getElementById(id).addEventListener('click', () => { for (const [oid] of srcMap) document.getElementById(oid).classList.toggle('active-pill', oid === id); loadSource(src); saveSessionState(); });
+  document.getElementById('search-box').addEventListener('input', e => { cancelConfirmBar(); state.searchQuery = e.target.value; saveSessionState(); renderCollection(); });
+  document.getElementById('chk-select-all').addEventListener('change', e => { cancelConfirmBar(); for (const item of getVisibleItems()) { if (e.target.checked) state.selectedIds.add(item.id); else state.selectedIds.delete(item.id); } renderCollection(); });
+  const syncExportClick = (fmt, closeAfter) => { if (state.exportInFlight) return; state.exportInFlight = true; try { const sel = getSelectedList().filter(it => it.type === 'TAB' && shouldIncludeSummaryInDoc(it)); const p = requestOriginsSync(sel); exportAndMaybeClose(fmt, closeAfter, p); } catch (e) { console.warn('[sch] exportClick', e); state.exportInFlight = false; } };
+  document.getElementById('btn-save-close').addEventListener('click', () => syncExportClick('TXT', true));
+  document.getElementById('btn-save-txt').addEventListener('click', () => syncExportClick('TXT', false));
+  document.getElementById('btn-save-md').addEventListener('click', () => syncExportClick('MD', false));
   document.getElementById('btn-save-ics-batch').addEventListener('click', () => {
-    const sel = getSelectedList();
-    const list = sel.length ? sel : getVisibleItems().filter(i => getEffectiveRule(i).status !== 'skip');
+    const sel = getSelectedList(), list = sel.length ? sel : getVisibleItems().filter(i => getEffectiveRule(i).status !== 'skip');
     if (!list.length) return;
     const { start, end } = getCalWindow();
-    const ics = buildICS([{ uid: `batch-${Date.now()}@harvester`, start, end, summary: `Focus Block (${list.length} items)`, description: list.map(i => `${i.title} - ${i.url}`).join('\n'), url: list[0].url }]);
-    downloadBlob(ics, 'batch-study-block.ics', 'text/calendar;charset=utf-8');
+    downloadBlob(buildICS([{ uid: 'batch-' + Date.now() + '@harvester', start, end, summary: 'Focus Block (' + list.length + ' items)', description: list.map(i => i.title + ' - ' + i.url).join('\n'), url: list[0].url }]), 'batch-study-block.ics', 'text/calendar;charset=utf-8');
   });
-  document.getElementById('btn-remove-only').addEventListener('click', async () => {
+  document.getElementById('btn-remove-only').addEventListener('click', () => {
     const sel = getSelectedList();
     if (!sel.length) return;
-    await removeBrowserItems(sel); await loadSource(state.source);
+    const toRemove = [...sel], srcLabel = getSourceLabel(state.source);
+    openConfirmBar('Remove ' + toRemove.length + ' selected ' + (toRemove.length === 1 ? 'item' : 'items') + ' from ' + srcLabel + '?', async () => { await removeBrowserItems(toRemove); await loadSource(state.source); });
   });
-
-  document.getElementById('btn-close-sideline').addEventListener('click', () => {
-    state.lockedItemId = null;
-    document.getElementById('neon-sideline').classList.add('hidden');
-    renderCollection();
-  });
-
+  document.getElementById('btn-confirm-yes').addEventListener('click', async () => { const fn = state.confirmAction; cancelConfirmBar(); if (fn) await fn(); });
+  document.getElementById('btn-confirm-no').addEventListener('click', () => cancelConfirmBar());
+  document.addEventListener('keydown', e => { const bar = document.getElementById('confirm-bar'); if (e.key === 'Escape' && bar && !bar.hidden) { e.preventDefault(); cancelConfirmBar(); } });
+  document.getElementById('btn-close-sideline').addEventListener('click', () => { sidelineGuard.invalidate(); state.lockedItemId = null; document.getElementById('neon-sideline').classList.add('hidden'); renderCollection(); });
   document.getElementById('collection-list').addEventListener('click', e => {
     const colBtn = e.target.closest('button[data-action="collapse"]');
-    if (colBtn) {
-      const h = colBtn.dataset.host;
-      if (state.collapsedHosts.has(h)) state.collapsedHosts.delete(h);
-      else state.collapsedHosts.add(h);
-      renderCollection(); return;
-    }
+    if (colBtn) { const h = colBtn.dataset.host; if (state.collapsedHosts.has(h)) state.collapsedHosts.delete(h); else state.collapsedHosts.add(h); renderCollection(); return; }
     const hChk = e.target.closest('.host-chk');
-    if (hChk) {
-      const h = hChk.dataset.host;
-      for (const it of getVisibleItems().filter(x => getHostname(x.url) === h)) {
-        if (hChk.checked) state.selectedIds.add(it.id);
-        else state.selectedIds.delete(it.id);
-      }
-      renderCollection(); return;
-    }
+    if (hChk) { cancelConfirmBar(); const h = hChk.dataset.host; for (const it of getVisibleItems().filter(x => getHostname(x.url) === h)) { if (hChk.checked) state.selectedIds.add(it.id); else state.selectedIds.delete(it.id); } renderCollection(); return; }
     const actBtn = e.target.closest('button[data-action]');
     if (!actBtn) return;
     const { action, host } = actBtn.dataset;
-    if (action === 'host-useful') { state.settings.domain_preferences[host] = { status: 'informative' }; saveSettings(); renderCollection(); }
-    else if (action === 'host-skip') { state.settings.domain_preferences[host] = { status: 'skip' }; saveSettings(); renderCollection(); }
-    else if (action === 'host-ics') {
+    if (action === 'host-useful') {
+      cancelConfirmBar();
+      if (state.settings.domain_preferences[host]?.status === 'informative') delete state.settings.domain_preferences[host];
+      else state.settings.domain_preferences[host] = { status: 'informative' };
+      saveSettings(); if (state.activeItem && getHostname(state.activeItem.url) === host) openNeonSideline(state.activeItem); renderCollection();
+    } else if (action === 'host-skip') {
+      cancelConfirmBar();
+      if (state.settings.domain_preferences[host]?.status === 'skip') delete state.settings.domain_preferences[host];
+      else state.settings.domain_preferences[host] = { status: 'skip' };
+      saveSettings(); if (state.activeItem && getHostname(state.activeItem.url) === host) openNeonSideline(state.activeItem); renderCollection();
+    } else if (action === 'host-ics') {
       const group = getVisibleItems().filter(x => getHostname(x.url) === host);
       if (!group.length) return;
       const { start, end } = getCalWindow();
-      const ics = buildICS([{ uid: `host-${Date.now()}@harvester`, start, end, summary: `Focus: ${host} (${group.length} pages)`, description: group.map(i => `${i.title} - ${i.url}`).join('\n'), url: group[0].url }]);
-      downloadBlob(ics, `cluster-${host}.ics`, 'text/calendar;charset=utf-8');
+      downloadBlob(buildICS([{ uid: 'host-' + Date.now() + '@harvester', start, end, summary: 'Focus: ' + host + ' (' + group.length + ' pages)', description: group.map(i => i.title + ' - ' + i.url).join('\n'), url: group[0].url }]), 'cluster-' + host + '.ics', 'text/calendar;charset=utf-8');
     }
   });
-
-  document.getElementById('btn-page-useful').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    state.settings.page_overrides[normalizeUrl(state.activeItem.url)] = { status: 'informative' };
-    saveSettings(); openNeonSideline(state.activeItem); renderCollection();
-  });
-  document.getElementById('btn-page-skip').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    state.settings.page_overrides[normalizeUrl(state.activeItem.url)] = { status: 'skip' };
-    saveSettings(); openNeonSideline(state.activeItem); renderCollection();
-  });
-
-  document.getElementById('btn-include-in-doc').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    const u = normalizeUrl(state.activeItem.url);
-    const curr = shouldIncludeSummaryInDoc(state.activeItem);
-    state.pageDocIncludes[u] = !curr;
-    openNeonSideline(state.activeItem);
-    renderCollection();
-  });
-
-  document.getElementById('btn-cal-ics').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    const { start, end } = getCalWindow();
-    const ics = buildICS([{ uid: `item-${Date.now()}@harvester`, start, end, summary: `Read: ${state.activeItem.title}`, description: `Source: ${state.activeItem.url}`, url: state.activeItem.url }]);
-    downloadBlob(ics, `reminder-${getHostname(state.activeItem.url)}.ics`, 'text/calendar;charset=utf-8');
-  });
-  document.getElementById('btn-cal-google').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    const { start, end } = getCalWindow();
-    window.open(`https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent('Read: ' + state.activeItem.title)}&dates=${formatICSDate(start)}/${formatICSDate(end)}&details=${encodeURIComponent(state.activeItem.url)}`, '_blank', 'noopener');
-  });
-  document.getElementById('btn-cal-outlook').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    const start = new Date(Date.now() + 3600000);
-    const end = new Date(start.getTime() + 45 * 60000);
-    window.open(`https://outlook.live.com/calendar/0/deeplink/compose?path=/calendar/action/compose&rru=addevent&subject=${encodeURIComponent('Read: ' + state.activeItem.title)}&startdt=${encodeURIComponent(start.toISOString())}&enddt=${encodeURIComponent(end.toISOString())}&body=${encodeURIComponent(state.activeItem.url)}`, '_blank', 'noopener');
-  });
-  document.getElementById('btn-cal-yahoo').addEventListener('click', () => {
-    if (!state.activeItem) return;
-    const start = new Date(Date.now() + 3600000);
-    window.open(`https://calendar.yahoo.com/?v=60&title=${encodeURIComponent('Read: ' + state.activeItem.title)}&st=${formatICSDate(start)}&dur=0045&desc=${encodeURIComponent(state.activeItem.url)}`, '_blank', 'noopener');
-  });
+  document.getElementById('btn-page-useful').addEventListener('click', () => { if (!state.activeItem) return; cancelConfirmBar(); const u = normalizeUrl(state.activeItem.url); if (state.settings.page_overrides[u]?.status === 'informative') delete state.settings.page_overrides[u]; else state.settings.page_overrides[u] = { status: 'informative' }; saveSettings(); openNeonSideline(state.activeItem); renderCollection(); });
+  document.getElementById('btn-page-skip').addEventListener('click', () => { if (!state.activeItem) return; cancelConfirmBar(); const u = normalizeUrl(state.activeItem.url); if (state.settings.page_overrides[u]?.status === 'skip') delete state.settings.page_overrides[u]; else state.settings.page_overrides[u] = { status: 'skip' }; saveSettings(); openNeonSideline(state.activeItem); renderCollection(); });
+  document.getElementById('btn-include-in-doc').addEventListener('click', async () => { if (!state.activeItem) return; const targetItem = state.activeItem; const p = targetItem.type === 'TAB' ? requestOriginsSync([targetItem]) : Promise.resolve(false); const clickTok = sidelineGuard.next(state.activePage + ':' + state.source + ':' + targetItem.id); state.settings.page_doc_includes = togglePageDocInclude(state.settings.page_doc_includes, targetItem.url, shouldIncludeSummaryInDoc(targetItem), 1000); saveSettings(); renderCollection(); await p; if (!sidelineGuard.isCurrent(clickTok, state.activePage + ':' + state.source + ':' + (state.activeItem && state.activeItem.id))) return; openNeonSideline(targetItem, clickTok); });
+  document.getElementById('btn-cal-ics').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); downloadBlob(buildICS([{ start, end, summary: 'Read: ' + state.activeItem.title, description: 'Source: ' + state.activeItem.url, url: state.activeItem.url }]), 'reminder-' + getHostname(state.activeItem.url) + '.ics', 'text/calendar;charset=utf-8'); });
+  document.getElementById('btn-cal-google').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); window.open(buildGoogleCalUrl({ title: state.activeItem.title, url: state.activeItem.url, start, end }), '_blank', 'noopener'); });
+  document.getElementById('btn-cal-outlook').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); window.open(buildOutlookCalUrl({ title: state.activeItem.title, url: state.activeItem.url, start, end }), '_blank', 'noopener'); });
+  document.getElementById('btn-cal-yahoo').addEventListener('click', () => { if (!state.activeItem) return; const { start, end } = getCalWindow(); window.open(buildYahooCalUrl({ title: state.activeItem.title, url: state.activeItem.url, start, end }), '_blank', 'noopener'); });
 
   const dropZone = document.getElementById('studio-drop-zone');
   const fileIn = document.getElementById('studio-file-input');
@@ -706,9 +875,18 @@ function bindEvents() {
   dropZone.addEventListener('drop', e => { e.preventDefault(); handleStudioUpload(e.dataTransfer.files); });
 
   document.getElementById('btn-confirm-dedup').addEventListener('click', () => {
-    document.getElementById('btn-dl-clean-txt').disabled = false;
-    document.getElementById('btn-dl-clean-md').disabled = false;
-    document.getElementById('studio-dup-list').innerHTML = `<span style="color:var(--neon-green);">✔ Duplicates removed. Ready to download clean .TXT or .MD above.</span>`;
+    state.uploadedRawEntries = state.deduplicatedEntries.slice();
+    const count = state.deduplicatedEntries.length;
+    const statsEl = document.getElementById('studio-stats');
+    if (statsEl) {
+      statsEl.classList.remove('hidden');
+      statsEl.innerHTML = 'Confirmed <strong>' + count + '</strong> unique items • <strong style="color:var(--neon-green);">0 duplicates remaining</strong>';
+    }
+    document.getElementById('btn-confirm-dedup').disabled = true;
+    document.getElementById('btn-dl-clean-txt').disabled = count === 0;
+    document.getElementById('btn-dl-clean-md').disabled = count === 0;
+    document.getElementById('studio-dup-list').innerHTML = '<span style="color:var(--neon-green);">✔ Duplicates removed. Ready to download clean .TXT or .MD above.</span>';
+    computeBrowserMatches();
   });
   document.getElementById('btn-dl-clean-txt').addEventListener('click', () => downloadBlob(formatTxt(state.deduplicatedEntries), `clean_list.txt`, 'text/plain;charset=utf-8'));
   document.getElementById('btn-dl-clean-md').addEventListener('click', () => downloadBlob(formatMd(state.deduplicatedEntries), `clean_notes.md`, 'text/markdown;charset=utf-8'));
@@ -719,17 +897,14 @@ function bindEvents() {
     switchPage('COLLECTION'); renderCollection();
   });
   document.getElementById('btn-match-filter').addEventListener('click', () => {
-    computeBrowserMatches(); state.filterOnlyMatches = true;
+    computeBrowserMatches(); state.filterOnlyMatches = true; saveSessionState();
     for (const id of state.matchedIds) state.selectedIds.add(id);
     switchPage('COLLECTION'); renderCollection();
   });
   document.getElementById('btn-match-highlight').addEventListener('click', () => {
-    computeBrowserMatches(); state.highlightMatches = true;
+    computeBrowserMatches(); state.highlightMatches = true; saveSessionState();
     switchPage('COLLECTION'); renderCollection();
   });
   document.getElementById('btn-vector-search').addEventListener('click', runSemanticVectorSearch);
 }
 
-function escapeHTML(str) {
-  return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}

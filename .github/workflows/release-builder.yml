@@ -3,10 +3,28 @@ on:
   push:
     tags:
       - 'v*'
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - name: Pack Pure Extension ZIP
-        run: cd extension && zip -r ../Semantic_Context_Harvester_Release.zip manifest.json popup.html popup.js icon.png
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run Unit Tests
+        run: npm test
+      - name: Build Extension Release Zip
+        run: node toolkit/build-release.js
+      - name: Verify Tag Matches Manifest & Root Layout
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          MF_VER=$(node -p "require('./extension/manifest.json').version")
+          test "$TAG_VER" = "$MF_VER"
+          ZIP="dist/semantic-context-harvester-v${MF_VER}.zip"
+          unzip -l "$ZIP" | grep -q " manifest.json$"
+      - name: Publish Release Asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/semantic-context-harvester-v*.zip

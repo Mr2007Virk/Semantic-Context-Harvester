@@ -1,27 +1,32 @@
 {
   "manifest_version": 3,
-  "name": "Semantic Context Harvester \u2014 Tab & Reading Studio",
-  "version": "4.0.0",
-  "description": "Organize tabs, bookmarks, and reading lists by website. Live sideline summaries, multi-file duplicate cleaner, semantic search, and calendar reminders.",
+  "name": "Tab & Reading Studio \u2014 Context & Calendar",
+  "version": "4.2.0",
+  "description": "Organize tabs, bookmarks, and reading lists. Deduplicate saved exports, compare URLs, and schedule 45m study blocks (.ics).",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": [
     "tabs",
     "bookmarks",
     "readingList",
-    "scripting",
+    "storage",
     "activeTab",
-    "storage"
+    "scripting"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_icon": "icon.png",
-    "default_title": "Tab & Reading Studio (Alt+S)"
-  },
-  "commands": {
-    "_execute_action": {
-      "suggested_key": {
-        "default": "Alt+S"
-      },
-      "description": "Launch Tab & Reading Studio"
+    "default_title": "Open Tab & Reading Studio",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
     }
   }
 }
