@@ -1,0 +1,10 @@
+{
+  "name": "semantic-context-harvester",
+  "private": true,
+  "scripts": {
+    "test": "node --test toolkit/tests/*.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

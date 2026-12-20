@@ -1,3 +1,15 @@
+const {
+  getHostname,
+  normalizeUrl,
+  normalizeTitle,
+  windowSignature,
+  formatICSDate,
+  buildICS,
+  escapeHTML,
+  formatTxt,
+  formatMd
+} = SCHLib;
+
 const STORAGE_KEY = 'sch_studio_registry_v4';
 
 const state = {
@@ -61,26 +73,6 @@ function applyTopUI() {
     docToggleBtn.classList.toggle('active-green', state.includeDocSummaries);
     docToggleBtn.textContent = state.includeDocSummaries ? '+ Doc Summaries: ON' : '+ Doc Summaries: OFF';
   }
-}
-
-function getHostname(url) {
-  try { return new URL(url).hostname.replace(/^www\./i, '') || 'local.page'; } catch { return 'local.page'; }
-}
-
-function normalizeUrl(url) {
-  if (!url) return '';
-  return String(url).trim().toLowerCase().split('#')[0].replace(/\/$/, '');
-}
-
-function normalizeTitle(title) {
-  if (!title) return '';
-  return String(title).trim().toLowerCase().replace(/\s+/g, ' ');
-}
-
-function windowSignature(title, url) {
-  const t = normalizeTitle(title);
-  const u = normalizeUrl(url);
-  return `${getHostname(url)}::${t.slice(0, 24)}::${u.length > 32 ? u.slice(-32) : u}`;
 }
 
 function getEffectiveRule(item) {
@@ -446,16 +438,6 @@ function getCalWindow() {
   return { start, end };
 }
 
-function buildICS(events) {
-  const stamp = formatICSDate(new Date());
-  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Semantic Context Harvester//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH'];
-  for (const ev of events) {
-    lines.push('BEGIN:VEVENT', `UID:${ev.uid}`, `DTSTAMP:${stamp}`, `DTSTART:${formatICSDate(ev.start)}`, `DTEND:${formatICSDate(ev.end)}`, 'DURATION:PT45M', `SUMMARY:${ev.summary.replace(/[,;\\]/g, ' ')}`, `DESCRIPTION:${ev.description.replace(/\r?\n/g, '\\n')}`, `URL:${ev.url}`, 'END:VEVENT');
-  }
-  lines.push('END:VCALENDAR');
-  return lines.join('\r\n');
-}
-
 async function handleStudioUpload(fileList) {
   if (!fileList || !fileList.length) return;
   const raw = [];
@@ -553,8 +535,6 @@ async function runSemanticVectorSearch() {
     </div>
   `).join('');
 }
-
-function formatICSDate(date) { return date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, ''); }
 
 function downloadBlob(content, filename, mimeType) {
   const blob = new Blob([content], { type: mimeType });
@@ -730,6 +710,3 @@ function bindEvents() {
   document.getElementById('btn-vector-search').addEventListener('click', runSemanticVectorSearch);
 }
 
-function escapeHTML(str) {
-  return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
